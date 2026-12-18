@@ -51,13 +51,39 @@ same relays.
 Architecture and settlement designs: [DESIGN.md](DESIGN.md).
 Wallet protocol: [`sequentia-extension/doc/PROVIDER.md`](https://github.com/ConcatenaLabs/sequentia-extension/blob/master/doc/PROVIDER.md).
 
-Static ES modules, no bundler, no framework. Serve the directory as-is;
-deployed behind Caddy at `/dex/` on the testnet box.
+Static ES modules, no bundler, no framework. Serve the directory as-is with
+nothing to build; on the testnet server Caddy serves it at `/dex/` via
+`handle_path /dex/*` and `file_server` from a directory readable by the web
+server user.
 
-Tests: `node --test`. CI runs them on every pull request and on `master`
+## Tests
+
+Unit tests: `node --test` runs `test/*.test.mjs`, covering the default view's
+merged book and pair orientation (`shared/market-book.js`), the Tickers panel
+(`shared/tickers.js`), charts and indicators (`shared/chart.js`,
+`shared/indicators.js`), the leaves and pools rooms (`shared/leaf-room.js`,
+`shared/pool-room.js`), wallet connectors and pairing (`shared/connectors.js`,
+`shared/provider.js`, with real NIP-44 encryption over an in-memory relay in
+`test/pairing.test.mjs`), and order status copy (`shared/order-words.js`,
+`shared/status-line.js`). CI runs them on every pull request and on `master`
 (`.github/workflows/tests.yml`).
 
-Run it locally: the relays, the asset registry and the prices answer only their own
+End-to-end drivers in sibling repositories serve this checkout as the site:
+
+- `sequentia-extension`: `test/market/drive.mjs` (default view),
+  `test/leaf-room/drive.mjs` (leaves room), and `test/resting/drive.mjs`
+  (orders resting in an operator's tree across both views), each with the
+  extension and a relay on a private chain.
+- `sequentia-connect`: `test/regtest/site-drive.mjs` (default view through the
+  daemon with two Core wallets and two daemons placing and taking a limit
+  order).
+- `sequentia-web-wallet`: `tooling/seqdex-bridge-drive.mjs` (default view
+  through the web wallet on the live testnet, both served by
+  `tooling/live-proxy.mjs --dex <this checkout>`).
+
+## Running locally
+
+The relays, the asset registry and the prices answer only their own
 origin (`https://sequentiatestnet.com`), so a copy served from elsewhere reads them
 through a proxy that serves the checkout at `/dex/` and passes every other path to the
 box under its own name. The extension repository's stand-in box does this in its
