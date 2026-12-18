@@ -253,8 +253,8 @@ Static ES modules, no bundler, no framework (house style). Served at
 `https://sequentiatestnet.com/dex/`. Pages: `index.html`, `market.html` and
 `portfolio.html` (the default view's markets, a pair and the portfolio), and in
 the developer view `rooms.html` (the room chooser), `lndex.html`,
-`onchain.html`, `confidential.html`, `channels.html` and the developer-mode
-`leaves.html`, over a
+`onchain.html`, `confidential.html`, `channels.html`, and the developer-mode
+`leaves.html` and `pools.html`, over a
 shared core (`shared/`): provider glue, asset metadata (registry + prices),
 relay book client, UI tokens.
 
@@ -264,12 +264,14 @@ read-only and says how to get one.
 
 The markets, a pair and the portfolio are one page (`js/shell.js`): `index.html`,
 `market.html` and `portfolio.html` serve the same shell, and each is a view of it. A link
-to one of them, a row of the Tickers panel, and back and forward change the address with
+to one of them, a row of the Tickers panel, programmatic navigation through
+`go` (`js/nav.js`), and back and forward change the address with
 the History API and swap the view; no page loads, so the header and the wallet's
 connection stay put. A view starts its timers and subscriptions in a lifecycle
 (`js/life.js`) that ends them when it leaves the screen. What the wallet holds, its
 orders, its features and its mode are read once for every view (`js/store.js`, one poll),
-so an order placed on a pair is in the portfolio at once.
+so an order placed on a pair is in the portfolio at once; after changing wallet state,
+call `refresh()` on `js/store.js`.
 
 The wallet is connected once. The choice is kept in the browser and the wallet is asked
 silently again on the next load and in every new tab (`getAccounts`; Ambra browser,
@@ -287,7 +289,9 @@ answer whose `provider` names it. Pages never ask which wallet is behind the
 door; they ask what it serves (`supports(method)`, or `rails()`, which groups the
 method list: the account, the default view's market orders, on-chain fills,
 instant swaps, Lightning pay and receive, inbound liquidity, leaves, orders
-filled from leaves, orders resting as leaves, pools), and offer only that.
+filled from leaves, orders resting as leaves, pools), and offer only that. Adding a
+new wallet connector means adding an entry in `shared/connectors.js`, never a branch
+in a page.
 
 - **The extension** (`extension`): `window.sequentia`, which must answer
   `getCapabilities` with `provider: 'sequentia-wallet-extension'`. Every method
@@ -339,6 +343,26 @@ and when the chooser opens: a page whose wallet is the extension never knocks on
 it. The chooser's words follow the default-mode contract
 (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "Connect").
 
+## Endpoints consumed
+
+All HTTP requests go same-origin under `https://sequentiatestnet.com` and are
+read-only:
+
+- `/registry/index.minimal.json` (asset metadata) and `/prices` (reference
+  prices), loaded by `shared/meta.js`.
+- `/seqob` (on-chain relay mount): `/v1/markets`, `/v1/tickers`, `/v1/rounds`,
+  and per-market `orderbook`, `fills`, `ticker`, `candles` and `trades`.
+- `/seqob-pln` (pure-Lightning relay mount): `/v1/markets` and per-market
+  `orderbook`.
+- `/seqob-conf` (confidential relay mount): `/v1/markets` and per-market
+  `orderbook?confidential=1`.
+
+`/seqob-chan` is reserved in `shared/book.js` for the planned P2P channel-offer
+book and is not deployed. Trades and orders never POST directly to a relay from
+the site; they go through the wallet's provider methods (`placeOrder`,
+`getOrders`, `cancelOrder` in the default view; the `dex*` and leaf methods in
+the rooms), which talk to the relay themselves.
+
 ## Provider protocol dependencies
 
 Live in `sequentia-extension` (`doc/PROVIDER.md` is the contract; changes
@@ -383,7 +407,8 @@ which settlement world the user is standing in.
 Charts are drawn with TradingView Lightweight Charts, vendored unmodified in
 `shared/vendor/lightweight-charts` (Apache-2.0; a page that shows a chart shows its
 NOTICE with a link to TradingView, and each chart keeps the library's
-attribution logo). `shared/chart.js` holds the price chart (candles or a step
+attribution logo; updating it replaces the file unmodified and updates its version
+and hash in `shared/vendor/README.md`). `shared/chart.js` holds the price chart (candles or a step
 line, with volume and indicators in panes of their own), the depth chart (the
 library's price-axis chart, the book sampled at even price steps), the ranges
 (1D, 1W and 1M as the wallets have them, then 3M, 1Y and All), a seven-day line
@@ -393,3 +418,6 @@ their place on the time axis. `shared/indicators.js` computes moving averages,
 EMA, Bollinger bands, VWAP and RSI from the relay's candles. The library is
 passed in rather than imported, so a wallet draws the same charts from its own
 copy of the one file.
+
+Public copy uses no em dashes, never abbreviates "Sequentia" to SEQ, and refers
+to the token as "the Sequence token (SEQ)".
