@@ -10,11 +10,21 @@ globalThis.location = { search: '', origin: 'https://example.test', pathname: '/
 const timers = [];
 globalThis.setInterval = (fn) => { timers.push(fn); return 0; };
 
-test('SeqDEX offers all four connectors, the extension first', async () => {
+test('SeqDEX offers all four connectors, the extension first, and never probes localhost unconditionally', async () => {
+  let localProbes = 0;
+  globalThis.fetch = async (url) => { if (String(url).includes('127.0.0.1:7419')) localProbes++; throw new Error('offline'); };
   delete globalThis.SEQ_PROVIDER_SITE;
+  store.clear();
+  const prevLen = timers.length;
   const P = await import('../shared/provider.js?seqdex');
   assert.deepEqual(P.connectors().map((c) => c.id), ['extension', 'local', 'webwallet', 'phone']);
   assert.equal(P.activeConnector().id, 'extension');
+  await P.localReady;
+  for (let i = prevLen; i < timers.length; i++) timers[i]();
+  assert.equal(localProbes, 0, 'ordinary visitors must not trigger 127.0.0.1:7419 background polling');
+  // Explicit on-demand probe works when user expands Sequentia Core
+  await P.probeLocalNow();
+  assert.equal(localProbes, 1, 'explicit probe reaches local connector on demand');
 });
 
 test('a site offering the web wallet alone reaches no other wallet', async () => {

@@ -5,12 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="shared/sequentia-mark.svg">
 <title>Confidential DEX · SeqDEX</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="shared/tokens.css">
 </head>
-<body class="surface-conf">
+<body class="surface-conf" data-room="conf">
 <div class="wrap">
   <header class="topbar"></header>
 
@@ -46,12 +43,6 @@
     </div>
   </div>
 </div>
-<script type="module">
-  import { initChrome, footer } from './shared/app.js';
-  import { runTradePage } from './js/trade-page.js';
-  await initChrome('confidential.html');
-  footer();
-  await runTradePage({ mount: 'conf', confOnly: true, fill: 'conf' });
-</script>
+<script type="module" src="js/trade-room-boot.js"></script>
 </body>
 </html>

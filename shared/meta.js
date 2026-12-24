@@ -1,70 +1,187 @@
-// Asset metadata (registry) + prices. Display-only mirrors of the wallet's
-// rules: user-facing names come from the registry, tickers and names are
-// untrusted text and must be clamped by the UI, precision defaults are never
-// guessed for real sends (the wallet enforces that side).
+// Asset metadata (registry) + prices + network config. Display-only mirrors of
+// the wallet's rules: user-facing names come from the registry, tickers and names
+// are untrusted text sanitized and clamped by the UI, and precision defaults are
+// never guessed for real sends (the wallet enforces that side).
 
-export const BASE = location.origin.includes('sequentiatestnet.com') ? location.origin : 'https://sequentiatestnet.com';
+const TESTNET_POLICY_HEX = 'c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40';
 
-const POLICY_HEX = 'c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40';
+// Strips ASCII/C1 controls, Unicode bidi overrides, zero-width/invisible format
+// chars, Hangul/Mongolian fillers, variation selectors, and Unicode Tag chars.
+const UNSAFE_CHARS = /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+
+export function sanitizeText(s, maxLen = 48) {
+  if (typeof s !== 'string') return '';
+  let out = s.replace(UNSAFE_CHARS, '');
+  // Use NFC (never NFKC) so full-width spoof characters like ＵＳＤＸ do not
+  // silently fold into ASCII verified tickers.
+  try { out = out.normalize('NFC'); } catch { /* ignore */ }
+  out = out.replace(UNSAFE_CHARS, '').replace(/\s+/g, ' ').trim();
+  // Slice by Unicode code points so surrogate-pair emojis never split cleanly in half.
+  return Array.from(out).slice(0, maxLen).join('');
+}
+
+export function detectNetwork(loc = globalThis.location, override = globalThis.SEQ_NET_CONFIG) {
+  const host = (loc && typeof loc.hostname === 'string' ? loc.hostname : '').toLowerCase();
+  const isTestnet = override && typeof override.isTestnet === 'boolean'
+    ? override.isTestnet
+    : (!host || host.includes('testnet') || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.test'));
+  const origin = (loc && typeof loc.origin === 'string' && /^https?:/.test(loc.origin)) ? loc.origin : '';
+  const sameOriginHost = host.includes('sequentiatestnet.com') || host.includes('sequentia.io') || host === 'localhost' || host === '127.0.0.1';
+  const base = (override && override.base)
+    || (sameOriginHost && origin ? origin : (isTestnet ? 'https://sequentiatestnet.com' : (origin || 'https://sequentia.io')));
+  // Never attach the testnet policy asset hex to mainnet SEQ.
+  const policyHexVal = (override && 'policyHex' in override)
+    ? override.policyHex
+    : (isTestnet ? TESTNET_POLICY_HEX : null);
+  return Object.freeze({
+    isTestnet,
+    base,
+    policyHex: policyHexVal,
+    policyTicker: (override && override.policyTicker) || (isTestnet ? 'tSEQ' : 'SEQ'),
+    policyName: (override && override.policyName) || 'Sequence',
+    btcName: (override && override.btcName) || (isTestnet ? 'Bitcoin testnet4' : 'Bitcoin'),
+    networkLabel: (override && override.networkLabel) || (isTestnet ? 'Sequentia testnet' : 'Sequentia'),
+    explorerUrl: (override && override.explorerUrl) || '/explorer/',
+    faucetUrl: (override && 'faucetUrl' in override) ? override.faucetUrl : (isTestnet ? '/faucet' : null),
+    downloadsUrl: (override && override.downloadsUrl) || (base + '/download/'),
+  });
+}
+
+export const NET = detectNetwork();
+export const BASE = NET.base;
+
+const POLICY_HEX = NET.policyHex;
 
 let REGISTRY = {};
 let PRICES = {};
 
+export function parseRegistry(idx) {
+  const m = {};
+  if (!idx || typeof idx !== 'object') return m;
+  for (const [id, v] of Object.entries(idx)) {
+    if (!Array.isArray(v)) continue;
+    const hex = String(id).toLowerCase();
+    const ticker = sanitizeText(v[1], 16) || (hex.slice(0, 6) + '…');
+    const name = sanitizeText(v[2], 48);
+    const domain = sanitizeText(v[0], 64);
+    const precision = Number.isInteger(v[3]) && v[3] >= 0 && v[3] <= 18 ? v[3] : 8;
+    m[hex] = { ticker, name, precision, domain, verified: !!v[4], supervised: !!v[5], known: true };
+  }
+  return m;
+}
+
+export function setRegistryForTest(reg, prices) {
+  if (reg) REGISTRY = { ...reg };
+  if (prices) PRICES = { ...prices };
+}
+
 export async function loadMeta() {
   await Promise.allSettled([
     fetch(BASE + '/registry/index.minimal.json', { cache: 'no-store' }).then((r) => r.json()).then((idx) => {
-      const m = {};
-      // Registry strings are untrusted; every render path puts them through
-      // textContent (shared/app.js el), so the only clamp needed is length.
-      const clamp = (s, n) => (typeof s === 'string') ? s.slice(0, n) : s;
-      for (const [id, v] of Object.entries(idx)) if (Array.isArray(v)) m[id] = { ticker: clamp(v[1], 16), name: clamp(v[2], 48), precision: v[3], domain: v[0], verified: !!v[4], supervised: !!v[5] };
-      REGISTRY = m;
+      REGISTRY = parseRegistry(idx);
     }),
     fetch(BASE + '/prices', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
       const m = {};
-      for (const [t, v] of Object.entries(d)) { const p = (v && typeof v === 'object') ? v.price : v; if (p > 0) m[t.toUpperCase()] = p; }
+      for (const [t, v] of Object.entries(d)) {
+        const p = (v && typeof v === 'object') ? v.price : v;
+        if (p > 0) m[String(t).toUpperCase()] = p;
+      }
       PRICES = m;
     }),
   ]);
 }
 
-export function assetMeta(hex) {
-  if (!hex) return { ticker: '?', name: '', precision: 8 };
-  if (hex === 'BTC') return { ticker: 'BTC', name: 'Bitcoin testnet4', precision: 8 };
-  if (hex === POLICY_HEX) return { ticker: 'tSEQ', name: 'Sequence', precision: 8 };
-  // No baked-in table of ids: a stale one names the wrong asset, which is
-  // worse than a truncated id while the registry is still loading.
-  return REGISTRY[hex] || { ticker: hex.slice(0, 6) + '…', name: 'Asset ' + hex.slice(0, 10) + '…', precision: 8 };
+export function isAssetId(s) {
+  return typeof s === 'string' && /^[0-9a-fA-F]{64}$/.test(s.trim());
 }
+
+export function assetMeta(hex) {
+  if (!hex) return { ticker: '?', name: '', precision: 8, domain: '', verified: false, supervised: false, known: false };
+  if (hex === 'BTC') return { ticker: 'BTC', name: NET.btcName, precision: 8, domain: 'bitcoin.org', verified: true, supervised: false, known: true };
+  const lc = String(hex).toLowerCase();
+  if (POLICY_HEX && lc === POLICY_HEX) return { ticker: NET.policyTicker, name: NET.policyName, precision: 8, domain: 'sequentia.io', verified: true, supervised: false, known: true };
+  return REGISTRY[lc] || { ticker: lc.slice(0, 6) + '…', name: 'Unverified ' + lc.slice(0, 10) + '…', precision: 8, domain: '', verified: false, supervised: false, known: false };
+}
+
+export function isAssetVerified(hex) {
+  if (!hex) return false;
+  if (hex === 'BTC') return true;
+  const lc = String(hex).toLowerCase();
+  if (POLICY_HEX && lc === POLICY_HEX) return true;
+  const r = REGISTRY[lc];
+  return !!(r && r.verified);
+}
+
 export function policyHex() { return POLICY_HEX; }
-// Id-by-ticker resolution for fixed catalogs (channel marketplace). Pinned to
-// the sequentia.io issuer domain so a squatter ticker on another domain cannot
-// hijack a catalog slot.
+
 export function assetByTicker(ticker, domain = 'sequentia.io') {
+  if (!ticker) return null;
+  const t = String(ticker).trim();
+  if (t.toUpperCase() === 'BTC') return 'BTC';
+  if (POLICY_HEX && (t.toUpperCase() === NET.policyTicker.toUpperCase() || t.toUpperCase() === 'SEQ' || t.toUpperCase() === 'TSEQ')) {
+    if (!domain || domain === 'sequentia.io') return POLICY_HEX;
+  }
   for (const [id, m] of Object.entries(REGISTRY)) {
-    if (m.ticker === ticker && (!domain || m.domain === domain)) return id;
+    if (!m.verified) continue;
+    if (m.ticker === t && (!domain || m.domain === domain)) return id;
   }
   return null;
 }
 
+// Resolves a URL pair token: exact 64-hex asset id, 'BTC', policy ticker, or a
+// VERIFIED registry ticker (never falls back to unverified squatter tickers).
+export function resolveAssetToken(token) {
+  const t = String(token || '').trim();
+  if (!t) return null;
+  if (t.toUpperCase() === 'BTC') return 'BTC';
+  if (isAssetId(t)) return t.toLowerCase();
+  const up = t.toUpperCase();
+  if (POLICY_HEX && (up === NET.policyTicker.toUpperCase() || up === 'SEQ' || up === 'TSEQ')) return POLICY_HEX;
+  let verifiedOther = null, verifiedCi = null;
+  for (const [id, m] of Object.entries(REGISTRY)) {
+    if (!m.verified) continue;
+    if (m.ticker === t && m.domain === 'sequentia.io') return id;
+    if (m.ticker === t && !verifiedOther) verifiedOther = id;
+    if (m.ticker.toUpperCase() === up && !verifiedCi) verifiedCi = id;
+  }
+  return verifiedOther || verifiedCi || null;
+}
+
+export function parsePairParam(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const parts = s.split('-');
+  if (parts.length !== 2) return null;
+  const a = resolveAssetToken(parts[0]);
+  const b = resolveAssetToken(parts[1]);
+  return a && b && a !== b ? { base: a, quote: b } : null;
+}
+
+export function assetUrlToken(hex) {
+  if (!hex) return '';
+  if (hex === 'BTC') return 'BTC';
+  const lc = String(hex).toLowerCase();
+  if (POLICY_HEX && lc === POLICY_HEX) return NET.policyTicker;
+  const m = REGISTRY[lc];
+  if (!m || !m.verified || !m.ticker || m.ticker.includes('-')) return lc;
+  if (resolveAssetToken(m.ticker) !== lc) return lc;
+  return m.ticker;
+}
+
+export function formatPairParam(base, quote) {
+  return assetUrlToken(base) + '-' + assetUrlToken(quote);
+}
+
 // SEQUENTIA: whether this asset's issuer can freeze holdings of it by consensus
-// rule (Sequentia src/supervision.h). Part of the asset's identity, committed in
-// its id, so it can never be added or removed later.
-//
-// It matters more here than almost anywhere else: a trader is about to ACQUIRE
-// the asset, and a resting order is a standing offer to acquire more. What a
-// freeze reaches is worth stating precisely, because the answer is favourable
-// to the DEX and counter-intuitive: an ordinary address holding the asset can
-// be frozen, but a channel, an HTLC or a covenant cannot, since the frozen
-// party is not the only party to those funds. So settlement in flight is never
-// caught halfway.
+// rule (Sequentia src/supervision.h).
 export function assetSupervised(hex) {
-  if (!hex || hex === 'BTC' || hex === POLICY_HEX) return false;
-  const r = REGISTRY[hex];
+  if (!hex || hex === 'BTC') return false;
+  const lc = String(hex).toLowerCase();
+  if (POLICY_HEX && lc === POLICY_HEX) return false;
+  const r = REGISTRY[lc];
   return !!(r && r.supervised);
 }
 
-// One sentence for a tooltip or a badge, wherever a market names an asset.
 export function supervisionNote(hex) {
   if (!assetSupervised(hex)) return '';
   return 'Supervised asset: its issuer can freeze holdings at ordinary addresses. '
@@ -80,24 +197,24 @@ export function fmtAtoms(atoms, d) {
   return (neg ? '-' : '') + s;
 }
 
-// Locale-free price formatting, up to 8 decimals, trailing zeros dropped.
-// Inputs on the ticket accept only digits and a point, so what the book shows
-// must read the same way: no thousands separators, no locale decimal comma.
 export function fmtPrice(p) {
   if (!Number.isFinite(p)) return '·';
   return p.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 }
 
-// The price of one whole unit of an asset in the reference currency, or null.
+// Reference USD price — restricted strictly to verified / canonical policy assets
+// so an unverified squatter token named "USDX" is never valued at $1.
 export function priceUsd(hex) {
-  const t = hex === 'BTC' ? 'BTC' : (hex === POLICY_HEX ? 'SEQ' : assetMeta(hex).ticker);
-  const p = PRICES[String(t).toUpperCase()] || (t === 'BTC' ? PRICES.TBTC : null);
+  if (!isAssetVerified(hex)) return null;
+  const lc = String(hex || '').toLowerCase();
+  const t = hex === 'BTC' ? 'BTC' : (POLICY_HEX && lc === POLICY_HEX ? 'SEQ' : assetMeta(hex).ticker);
+  const up = String(t).toUpperCase();
+  const p = PRICES[up] || (up === 'BTC' ? PRICES.TBTC : (up === 'TSEQ' ? PRICES.SEQ : null));
   return p > 0 ? p : null;
 }
 
 export function usdFor(hex, atoms) {
-  const t = hex === 'BTC' ? 'BTC' : (hex === POLICY_HEX ? 'SEQ' : assetMeta(hex).ticker);
-  const p = PRICES[String(t).toUpperCase()] || (t === 'BTC' ? PRICES.TBTC : null);
+  const p = priceUsd(hex);
   if (!(p > 0)) return null;
   const units = Number(BigInt(atoms)) / Math.pow(10, assetMeta(hex).precision || 8);
   return units * p;

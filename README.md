@@ -14,16 +14,17 @@ DESIGN.md, "Wallets", describes the interface all of them speak, and the extensi
 
 The site has two views, and follows the wallet's mode to choose between them.
 
-**The default view** is a trading terminal. **Markets** (`index.html`) lists every
-market priced every way round, grouped by asset, with its last price, 24-hour change
-and volume: choose an asset to price every market in it, or search. **A pair**
-(`market.html?pair=GOLD-USDX`) shows its price chart (candles or a line, ranges from
-a day to all, indicators, or the book's depth), the book and recent trades, an order
-ticket for market and limit orders, and your open orders, trades and history. The
-wallet chooses how each trade settles and shows what is given, got and paid before
-anything is signed; an order rests until it is filled, and what is left of it can be
-taken back once its time has run out. **Portfolio** (`portfolio.html`) shows one total
-in US dollars and each asset's one figure, your orders and your trades.
+**The default view** is a trading terminal. **Markets** (`index.html`) lists each
+market once in canonical human display orientation (fiat stablecoins quote BTC and
+other assets, e.g. `BTC / USDX`), with horizontal quote chips (`USDX · BTC · tSEQ · EURX · All`),
+sortable columns, debounced search, inactive/unverified filtering, and 50/page pagination.
+**A pair** (`market.html?pair=tSEQ-USDX`) features a horizontal Market Header with a
+searchable `/` pair switcher, a 3-column desktop terminal (`Chart | Order Book & Trades | Order Ticket`),
+price-impact and slippage previews for market orders, view-accurate limit previews with
+lock expiry, and a blotter (`Open orders | Balances | Trades | Order history`).
+**Portfolio** (`portfolio.html`) displays KPI cards (`Total Value`, `Available`,
+`In Open Orders`, `Arriving`), a Top-5 + `Other` allocation rollup, deepest-liquid-market
+`Trade` routing, and trade history CSV export.
 
 **The developer view**, shown while the wallet is in developer mode, adds one room
 per way of settling, each with its own book, unmerged:

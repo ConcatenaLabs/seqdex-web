@@ -138,3 +138,219 @@ test('a smallest fill typed in the shown base becomes the canonical base, at the
   assert.equal(minFillAtoms(1n, true, 3n * 10n ** 8n, 8), 1n);
   assert.throws(() => minFillAtoms(1n, true, 0n, 8), /price above zero/);
 });
+
+test('orientDisplay separates human display orientation from wire orientation: BTC/USDX, never USDX/BTC or BTC/GOLD', async () => {
+  const { orientDisplay, orientWire } = await import('../shared/market-book.js');
+  const E = 'ee'.repeat(32);
+  const t2 = (h) => (h === E ? 'EURX' : tickerOf(h));
+  // Wire keeps BTC as quote for /seqob-pln; display puts USDX/EURX as quote!
+  assert.deepEqual(orientWire('BTC', U, t2), { base: U, quote: 'BTC' });
+  assert.deepEqual(orientDisplay('BTC', U, t2), { base: 'BTC', quote: U });
+  assert.deepEqual(orientDisplay(U, 'BTC', t2), { base: 'BTC', quote: U });
+  assert.deepEqual(orientDisplay('BTC', E, t2), { base: 'BTC', quote: E });
+  // Against GOLD, BTC is quote -> GOLD / BTC, NEVER BTC / GOLD
+  assert.deepEqual(orientDisplay('BTC', G, t2), { base: G, quote: 'BTC' });
+  assert.deepEqual(orientDisplay(G, 'BTC', t2), { base: G, quote: 'BTC' });
+  // Against tSEQ, USDX > BTC > tSEQ > GOLD
+  assert.deepEqual(orientDisplay(S, U, t2), { base: S, quote: U });
+  assert.deepEqual(orientDisplay(S, 'BTC', t2), { base: S, quote: 'BTC' });
+  assert.deepEqual(orientDisplay(G, S, t2), { base: G, quote: S });
+});
+
+test('estimateLimitOrder computes fillsNow, restsBase, and totalQuote strictly in view orientation for both inv=false and inv=true', async () => {
+  const { estimateLimitOrder, invertBook } = await import('../shared/market-book.js');
+  // Canonical wire book: USDX / BTC (base=USDX, quote=BTC).
+  // Ask: selling 50,000 USDX at 0.00002 BTC/USDX (total 1 BTC)
+  // Bid: buying 50,000 USDX at 0.0000198 BTC/USDX (total 0.99 BTC)
+  const ONE = 10n ** 8n;
+  const wireBook = {
+    asks: [{ price: 0.00002, size: 50000n * ONE, total: 1n * ONE, orders: 1 }],
+    bids: [{ price: 0.0000198, size: 50000n * ONE, total: 99_000_000n, orders: 1 }],
+  };
+
+  // Case 1: inv === false (viewing wire orientation USDX/BTC directly).
+  // Buy 60,000 USDX at limit 0.00002 BTC/USDX -> 50,000 USDX fills now, 10,000 USDX rests, pay at most 1.2 BTC.
+  const limDirect = estimateLimitOrder(wireBook, 'buy', 60000n * ONE, 2000n, 8, 8);
+  assert.equal(limDirect.fillsNowBase, 50000n * ONE);
+  assert.equal(limDirect.restsBase, 10000n * ONE);
+  assert.equal(limDirect.totalQuote, 120_000_000n); // 1.2 BTC
+
+  // Case 2: inv === true (human display BTC / USDX -> inverted book!).
+  // Inverted asks come from wire bids: selling 0.99 BTC for 50,000 USDX (price ~50,505.05 USDX/BTC).
+  // User places Buy 2 BTC at limit 51,000 USDX/BTC:
+  //   Fills now: 0.99 BTC (in view.base = BTC!)
+  //   Rests on book: 1.01 BTC (in view.base = BTC!)
+  //   You pay at most: 102,000 USDX (in view.quote = USDX!)
+  const viewBook = invertBook(wireBook);
+  const limInv = estimateLimitOrder(viewBook, 'buy', 2n * ONE, 51000n * ONE, 8, 8);
+  assert.equal(limInv.fillsNowBase, 99_000_000n); // 0.99 BTC
+  assert.equal(limInv.restsBase, 101_000_000n);  // 1.01 BTC
+  assert.equal(limInv.totalQuote, 102000n * ONE); // 102,000 USDX
+
+  // Sell 1.5 BTC at limit 49,000 USDX/BTC against inverted bid (1 BTC at 50,000 USDX/BTC):
+  //   Fills now: 1 BTC, rests: 0.5 BTC, receive at least: 73,500 USDX
+  const sellInv = estimateLimitOrder(viewBook, 'sell', 150_000_000n, 49000n * ONE, 8, 8);
+  assert.equal(sellInv.fillsNowBase, 1n * ONE);
+  assert.equal(sellInv.restsBase, 50_000_000n);
+  assert.equal(sellInv.totalQuote, 73500n * ONE);
+});
+
+test('estimateMarketImpact computes avgPrice, impactPct, worstPrice, refDeviationPct, severity, and slippage cap', async () => {
+  const { estimateMarketImpact, limitPriceForSlippage } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const book = {
+    asks: [
+      { price: 100, size: 1n * ONE, total: 100n * ONE },
+      { price: 103, size: 1n * ONE, total: 103n * ONE },
+      { price: 115, size: 2n * ONE, total: 230n * ONE },
+    ],
+    bids: [{ price: 99, size: 2n * ONE, total: 198n * ONE }],
+  };
+  // Small buy within top level: 0% impact -> 'ok'
+  const ok = estimateMarketImpact(book, 'buy', 50_000_000n, 8, 8, 100);
+  assert.equal(ok.avgPrice, 100);
+  assert.equal(ok.worstPrice, 100);
+  assert.equal(ok.impactPct, 0);
+  assert.equal(ok.severity, 'ok');
+
+  // Medium buy across 2 levels: avg = 101.5, impact = 1.5% -> 'warn'
+  const warn = estimateMarketImpact(book, 'buy', 2n * ONE, 8, 8, 100);
+  assert.ok(Math.abs(warn.avgPrice - 101.5) < 1e-9);
+  assert.equal(warn.worstPrice, 103);
+  assert.ok(warn.impactPct > 1.49 && warn.impactPct < 1.51);
+  assert.equal(warn.severity, 'warn');
+
+  // Large buy across all 3 levels: avg = 433 / 4 = 108.25, impact = 8.25% -> 'high'
+  const high = estimateMarketImpact(book, 'buy', 4n * ONE, 8, 8, 100);
+  assert.ok(Math.abs(high.avgPrice - 108.25) < 1e-9);
+  assert.equal(high.worstPrice, 115);
+  assert.ok(high.impactPct > 8.2 && high.impactPct < 8.3);
+  assert.equal(high.severity, 'high');
+
+  // Slippage cap: +1% on 100 -> 101 * 1e8; -1% on 99 -> 98.01 * 1e8
+  assert.equal(limitPriceForSlippage(100, 'buy', 1, 8), 101n * ONE);
+  assert.equal(limitPriceForSlippage(99, 'sell', 1, 8), 98_0100_0000n);
+});
+
+test('buildCanonicalOrder fails closed on relay errors, unloaded/empty book, missing cap support, and unconfirmed >5% impact', async () => {
+  const { buildCanonicalOrder } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const thinBook = {
+    asks: [
+      { price: 100, size: 1n * ONE, total: 100n * ONE },
+      { price: 115, size: 2n * ONE, total: 230n * ONE },
+    ],
+    bids: [{ price: 99, size: 2n * ONE, total: 198n * ONE }],
+  };
+  const baseArgs = {
+    type: 'market', side: 'buy', inv: false, canon: { base: G, quote: U },
+    baseAtoms: 1n * ONE, quoteAtoms: 100n * ONE,
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: thinBook, bookLoaded: true, bookError: null,
+    slippageCap: 1, supportsNoRest: true,
+  };
+
+  // Relay error -> refuses cleanly (never sends uncapped market order)
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, bookError: 'HTTP 502' }), /Order book unavailable/);
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, bookLoaded: false }), /Order book unavailable/);
+  // Empty counterparty side -> refuses cleanly
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, book: { asks: [], bids: thinBook.bids } }), /No liquidity/);
+  // Explicit 1% slippage cap submits IOC limit (type: 'limit', rest: false) at bestAsk * 1.01
+  const capped = buildCanonicalOrder(baseArgs);
+  assert.equal(capped.type, 'limit');
+  assert.equal(capped.rest, false);
+  assert.equal(capped.price, (101n * ONE).toString());
+  // If wallet lacks order-no-rest and slippageCap != null -> refuses cleanly instead of silently downgrading!
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, supportsNoRest: false }), /does not support capped market orders/);
+  // High impact (>5%) refused unless confirmed with a recorded confirmedImpactPct AND not worsened by >1%
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: false }), /High price impact/);
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: true, confirmedImpactPct: null }), /High price impact/);
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: true, confirmedImpactPct: 5.0 }), /High price impact/);
+  const okHigh = buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: true, confirmedImpactPct: 10.0, slippageCap: null });
+  assert.equal(okHigh.type, 'market');
+});
+
+test('inverted canonical limit prices (BTC/USDX at 47,570) round strictly in user favor and match signed quote exactness', async () => {
+  const { invertPriceToCanon, buildCanonicalOrder, estimateLimitOrder, priceAtoms } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const p47570 = priceAtoms('47570', 8);
+
+  // BTC / USDX (inv = true, canon = USDX / BTC):
+  // View Buy BTC at 47,570 -> canon Sell USDX -> MUST ceil to 2103 sats/USDX (1/0.00002103 = 47,551.12 <= 47,570!)
+  const buyCanon = invertPriceToCanon(p47570, 'buy', 8, 8);
+  assert.equal(buyCanon, 2103n);
+  assert.ok(1e8 / Number(buyCanon) <= 47570);
+
+  // View Sell BTC at 47,570 -> canon Buy USDX -> MUST floor to 2102 sats/USDX (1/0.00002102 = 47,573.74 >= 47,570!)
+  const sellCanon = invertPriceToCanon(p47570, 'sell', 8, 8);
+  assert.equal(sellCanon, 2102n);
+  assert.ok(1e8 / Number(sellCanon) >= 47570);
+
+  // buildCanonicalOrder emits exact favorable rounded canonical price for inverted BTC/USDX
+  const ord = buildCanonicalOrder({
+    type: 'limit', side: 'buy', inv: true, canon: { base: U, quote: 'BTC' },
+    baseAtoms: 1n * ONE, quoteAtoms: 47570n * ONE, viewPriceAtoms: p47570,
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: { asks: [], bids: [] }, bookLoaded: true,
+  });
+  assert.equal(ord.side, 'sell');
+  assert.equal(ord.price, '2103');
+  assert.equal(ord.amount, (47570n * ONE).toString());
+
+  // Preview totalQuote matches exact signed canonical quote (47,570.00 USDX), deriving base from signed price!
+  const lim = estimateLimitOrder({ asks: [], bids: [] }, 'buy', 1n * ONE, p47570, 8, 8, {
+    inv: true, canonQuotePrec: 8, quoteAtoms: 47570n * ONE,
+  });
+  assert.equal(lim.canonPriceAtoms, 2103n);
+  assert.equal(lim.totalQuote, 47570n * ONE);
+  assert.equal(lim.effectiveBase, (47570n * ONE * 2103n) / ONE);
+
+  // Non-inverted Buy rounds totalQuote UP (ceiling) matching wallet restTerms
+  const nonInvBuy = estimateLimitOrder({ asks: [], bids: [] }, 'buy', 1n, 3n, 8, 8);
+  assert.equal(nonInvBuy.totalQuote, 1n);
+
+  // Extreme 2-decimal edge case where floor truncates to 0 -> refused cleanly!
+  assert.throws(() => invertPriceToCanon(priceAtoms('500', 2), 'sell', 2, 2), /outside the market tick precision/);
+});
+
+test('malformed offers (price <= 0, size <= 0, or bad pool ask_den === 0) are skipped without crashing the book', async () => {
+  const { rowOf, mergeBook, estimateMarketImpact, invertBook } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  // Malformed Lightning offer with offer_amount = "0" (price = 0) rejected by rowOf
+  const badLn = {
+    offer_id: 'bad', pair: { base_asset: G, quote_asset: 'BTC' },
+    trade_dir: 'TRADE_DIR_BUY', base_amount: '100000000', offer_amount: '0', want_amount: '100000000',
+    lightning: { ln_direction: 2 }, expires_at_unix: '0',
+  };
+  assert.equal(rowOf(badLn, { base: G, quote: 'BTC', basePrec: 8, quotePrec: 8 }), null);
+
+  // Malformed pool offer with ask_den = "0" is skipped by mergeBook without crashing valid orders
+  const badPool = {
+    offer_id: 'badpool', offer_asset: G, want_asset: U, offer_amount: '100',
+    pool: { ask_num: '10', ask_den: '0', reserve: '0' },
+  };
+  const goodCov = cov(G, U, 100, 4100, 1);
+  const merged = mergeBook([badPool, goodCov], { base: G, quote: U, basePrec: 8, quotePrec: 8, pools: true });
+  assert.equal(merged.asks.length, 1);
+  assert.equal(merged.asks[0].price, 4100);
+
+  // Malformed price=0 ask level at index 0 is skipped before reading bestPrice in estimateMarketImpact
+  const dirtyBook = {
+    asks: [
+      { price: 0, size: 10n * ONE, total: 0n },
+      { price: 100, size: 1n * ONE, total: 100n * ONE },
+      { price: 112, size: 2n * ONE, total: 224n * ONE },
+    ],
+    bids: [
+      { price: 0, size: 5n * ONE, total: 0n },
+      { price: 99, size: 1n * ONE, total: 99n * ONE },
+    ],
+  };
+  const imp = estimateMarketImpact(dirtyBook, 'buy', 3n * ONE, 8, 8);
+  assert.equal(imp.bestPrice, 100);
+  assert.equal(imp.severity, 'high');
+  const inv = invertBook(dirtyBook);
+  assert.equal(inv.asks.length, 1);
+  assert.equal(inv.bids.length, 2);
+  assert.ok(inv.asks[0].price > 0 && Number.isFinite(inv.asks[0].price));
+});
