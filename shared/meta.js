@@ -122,6 +122,7 @@ export function assetByTicker(ticker, domain = 'sequentia.io') {
     if (!domain || domain === 'sequentia.io') return POLICY_HEX;
   }
   for (const [id, m] of Object.entries(REGISTRY)) {
+    if (!m.verified) continue;
     if (m.ticker === t && (!domain || m.domain === domain)) return id;
   }
   return null;

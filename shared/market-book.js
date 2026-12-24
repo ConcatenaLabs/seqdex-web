@@ -118,7 +118,9 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
 }
 
 export function mergeBook(offers, opts) {
-  const rows = (offers || []).map((o) => rowOf(o, opts)).filter(Boolean);
+  const rows = (offers || []).map((o) => {
+    try { return rowOf(o, opts); } catch { return null; }
+  }).filter(Boolean);
   const level = (side, cmp) => {
     const byPrice = new Map();
     for (const r of rows.filter((x) => x.side === side)) {
@@ -205,40 +207,49 @@ export function estimate(book, side, amount) {
 }
 
 // View-oriented limit-order preview computed from the ACTUAL signed canonical price
-// (so inverted pairs like BTC / USDX preview exact post-rounding amounts).
+// and signed canonical amount:
+//  - When inv === true, the signed order fixes `quoteAtoms` at `canonPriceAtoms`, so
+//    totalQuote equals the exact signed quote amount and base is derived conservatively.
+//  - When inv === false, Buy rounds totalQuote UP (matching the wallet's restTerms).
 export function estimateLimitOrder(viewBook, side, amountBaseAtoms, limitPriceAtoms, basePrec, quotePrec, opts = {}) {
   const amt = big(amountBaseAtoms);
   const pAtoms = big(limitPriceAtoms);
   const inv = !!opts.inv;
   const canonQuotePrec = opts.canonQuotePrec ?? basePrec;
   if (amt <= 0n || pAtoms <= 0n) {
-    return { canonPriceAtoms: null, effectivePrice: null, fillsNowBase: 0n, fillsNowQuote: 0n, restsBase: 0n, totalQuote: 0n, avgFillPrice: null };
+    return { canonPriceAtoms: null, effectivePrice: null, effectiveBase: 0n, fillsNowBase: 0n, fillsNowQuote: 0n, restsBase: 0n, totalQuote: 0n, avgFillPrice: null };
   }
   const canonPriceAtoms = inv ? invertPriceToCanon(pAtoms, side, quotePrec, canonQuotePrec) : pAtoms;
   const lp = inv ? effectiveViewPrice(canonPriceAtoms, true, canonQuotePrec) : (Number(pAtoms) / Math.pow(10, quotePrec));
+  const oneBase = 10n ** BigInt(basePrec);
+  let totalQuote, effectiveBase;
+  if (inv) {
+    const qScale = 10n ** BigInt(quotePrec);
+    totalQuote = opts.quoteAtoms != null
+      ? big(opts.quoteAtoms)
+      : (side === 'buy' ? (amt * pAtoms + oneBase - 1n) / oneBase : (amt * pAtoms) / oneBase);
+    // Derive conservative base amount from the exact signed quote amount and canonical tick price.
+    effectiveBase = side === 'buy'
+      ? (totalQuote * canonPriceAtoms) / qScale
+      : (totalQuote * canonPriceAtoms + qScale - 1n) / qScale;
+  } else {
+    effectiveBase = amt;
+    totalQuote = side === 'buy'
+      ? (amt * pAtoms + oneBase - 1n) / oneBase
+      : (amt * pAtoms) / oneBase;
+  }
   const rawLevels = (viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : []).filter(validLevel);
   const matching = side === 'buy'
     ? rawLevels.filter((l) => l.price <= lp * (1 + 1e-9))
     : rawLevels.filter((l) => l.price >= lp * (1 - 1e-9));
-  const r = estimate({ asks: matching, bids: matching }, side, amt);
+  const r = estimate({ asks: matching, bids: matching }, side, effectiveBase);
   const fillsNowBase = r.base;
   const fillsNowQuote = r.quote;
-  const restsBase = amt > fillsNowBase ? amt - fillsNowBase : 0n;
-  let totalQuote;
-  if (inv) {
-    const qScale = 10n ** BigInt(quotePrec);
-    // Buy pays ceil(amt * 10^quotePrec / canonPriceAtoms); Sell receives floor(...)
-    totalQuote = side === 'buy'
-      ? (amt * qScale + canonPriceAtoms - 1n) / canonPriceAtoms
-      : (amt * qScale) / canonPriceAtoms;
-  } else {
-    const oneBase = 10n ** BigInt(basePrec);
-    totalQuote = (amt * pAtoms) / oneBase;
-  }
+  const restsBase = effectiveBase > fillsNowBase ? effectiveBase - fillsNowBase : 0n;
   const avgFillPrice = fillsNowBase > 0n
     ? (Number(fillsNowQuote) / Math.pow(10, quotePrec)) / (Number(fillsNowBase) / Math.pow(10, basePrec))
     : null;
-  return { canonPriceAtoms, effectivePrice: lp, fillsNowBase, fillsNowQuote, restsBase, totalQuote, avgFillPrice };
+  return { canonPriceAtoms, effectivePrice: lp, effectiveBase, fillsNowBase, fillsNowQuote, restsBase, totalQuote, avgFillPrice };
 }
 
 // View-oriented market-order impact & worst-price preview.
@@ -310,7 +321,7 @@ export function buildCanonicalOrder({
     if (bAmt <= 0n) throw new Error('enter how much you pay or receive');
     const imp = estimateMarketImpact(book, side, bAmt, viewBasePrec, viewQuotePrec, refPriceInQuote);
     if (imp.severity === 'high') {
-      const stale = confirmedImpactPct != null && imp.worstDelta > confirmedImpactPct + 1.0;
+      const stale = confirmedImpactPct == null || imp.worstDelta > confirmedImpactPct + 1.0;
       if (!highImpactConfirmed || stale) {
         throw new Error('High price impact (>5%) — confirm checkbox before submitting');
       }
@@ -318,11 +329,10 @@ export function buildCanonicalOrder({
     const amount = inv ? qAmt : bAmt;
     if (amount <= 0n) throw new Error('enter how much you pay or receive');
 
-    // Never silently fall back to uncapped market order when a slippage cap is selected!
+    // Never silently downgrade to uncapped market order when a slippage cap is selected!
     if (slippageCap != null) {
       if (!supportsNoRest) {
-        // Wallet does not advertise order-no-rest; only proceed as market if cap was explicitly disabled or unsupported.
-        return { type: 'market', base: canon.base, quote: canon.quote, side: cs, amount: amount.toString() };
+        throw new Error('This wallet does not support capped market orders; use a Limit order or select No cap');
       }
       const capViewPrice = limitPriceForSlippage(imp.bestPrice, side, slippageCap, viewQuotePrec);
       if (!capViewPrice || capViewPrice <= 0n) {

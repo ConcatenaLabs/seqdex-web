@@ -232,7 +232,7 @@ test('estimateMarketImpact computes avgPrice, impactPct, worstPrice, refDeviatio
   assert.equal(limitPriceForSlippage(99, 'sell', 1, 8), 98_0100_0000n);
 });
 
-test('P1-1: buildCanonicalOrder fails closed on relay errors, unloaded/empty book, unconfirmed >5% impact, and uses explicit 1% cap', async () => {
+test('buildCanonicalOrder fails closed on relay errors, unloaded/empty book, missing cap support, and unconfirmed >5% impact', async () => {
   const { buildCanonicalOrder } = await import('../shared/market-book.js');
   const ONE = 10n ** 8n;
   const thinBook = {
@@ -260,14 +260,17 @@ test('P1-1: buildCanonicalOrder fails closed on relay errors, unloaded/empty boo
   assert.equal(capped.type, 'limit');
   assert.equal(capped.rest, false);
   assert.equal(capped.price, (101n * ONE).toString());
-  // High impact (>5%) refused unless confirmed AND not worsened by >1%
+  // If wallet lacks order-no-rest and slippageCap != null -> refuses cleanly instead of silently downgrading!
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, supportsNoRest: false }), /does not support capped market orders/);
+  // High impact (>5%) refused unless confirmed with a recorded confirmedImpactPct AND not worsened by >1%
   assert.throws(() => buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: false }), /High price impact/);
+  assert.throws(() => buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: true, confirmedImpactPct: null }), /High price impact/);
   assert.throws(() => buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: true, confirmedImpactPct: 5.0 }), /High price impact/);
   const okHigh = buildCanonicalOrder({ ...baseArgs, baseAtoms: 3n * ONE, highImpactConfirmed: true, confirmedImpactPct: 10.0, slippageCap: null });
   assert.equal(okHigh.type, 'market');
 });
 
-test('P1-2: inverted canonical limit prices (BTC/USDX at 47,570) round strictly in user favor and refuse <= 0', async () => {
+test('inverted canonical limit prices (BTC/USDX at 47,570) round strictly in user favor and match signed quote exactness', async () => {
   const { invertPriceToCanon, buildCanonicalOrder, estimateLimitOrder, priceAtoms } = await import('../shared/market-book.js');
   const ONE = 10n ** 8n;
   const p47570 = priceAtoms('47570', 8);
@@ -292,18 +295,26 @@ test('P1-2: inverted canonical limit prices (BTC/USDX at 47,570) round strictly 
   });
   assert.equal(ord.side, 'sell');
   assert.equal(ord.price, '2103');
+  assert.equal(ord.amount, (47570n * ONE).toString());
 
-  // Preview matches the actual signed canonical price (<= 47,570 USDX for 1 BTC Buy!)
-  const lim = estimateLimitOrder({ asks: [], bids: [] }, 'buy', 1n * ONE, p47570, 8, 8, { inv: true, canonQuotePrec: 8 });
+  // Preview totalQuote matches exact signed canonical quote (47,570.00 USDX), deriving base from signed price!
+  const lim = estimateLimitOrder({ asks: [], bids: [] }, 'buy', 1n * ONE, p47570, 8, 8, {
+    inv: true, canonQuotePrec: 8, quoteAtoms: 47570n * ONE,
+  });
   assert.equal(lim.canonPriceAtoms, 2103n);
-  assert.ok(lim.totalQuote <= 47570n * ONE);
+  assert.equal(lim.totalQuote, 47570n * ONE);
+  assert.equal(lim.effectiveBase, (47570n * ONE * 2103n) / ONE);
+
+  // Non-inverted Buy rounds totalQuote UP (ceiling) matching wallet restTerms
+  const nonInvBuy = estimateLimitOrder({ asks: [], bids: [] }, 'buy', 1n, 3n, 8, 8);
+  assert.equal(nonInvBuy.totalQuote, 1n);
 
   // Extreme 2-decimal edge case where floor truncates to 0 -> refused cleanly!
   assert.throws(() => invertPriceToCanon(priceAtoms('500', 2), 'sell', 2, 2), /outside the market tick precision/);
 });
 
-test('P1-3: price <= 0 or size <= 0 offers are rejected in rowOf, estimateMarketImpact, and invertBook', async () => {
-  const { rowOf, estimateMarketImpact, invertBook } = await import('../shared/market-book.js');
+test('malformed offers (price <= 0, size <= 0, or bad pool ask_den === 0) are skipped without crashing the book', async () => {
+  const { rowOf, mergeBook, estimateMarketImpact, invertBook } = await import('../shared/market-book.js');
   const ONE = 10n ** 8n;
   // Malformed Lightning offer with offer_amount = "0" (price = 0) rejected by rowOf
   const badLn = {
@@ -312,6 +323,16 @@ test('P1-3: price <= 0 or size <= 0 offers are rejected in rowOf, estimateMarket
     lightning: { ln_direction: 2 }, expires_at_unix: '0',
   };
   assert.equal(rowOf(badLn, { base: G, quote: 'BTC', basePrec: 8, quotePrec: 8 }), null);
+
+  // Malformed pool offer with ask_den = "0" is skipped by mergeBook without crashing valid orders
+  const badPool = {
+    offer_id: 'badpool', offer_asset: G, want_asset: U, offer_amount: '100',
+    pool: { ask_num: '10', ask_den: '0', reserve: '0' },
+  };
+  const goodCov = cov(G, U, 100, 4100, 1);
+  const merged = mergeBook([badPool, goodCov], { base: G, quote: U, basePrec: 8, quotePrec: 8, pools: true });
+  assert.equal(merged.asks.length, 1);
+  assert.equal(merged.asks[0].price, 4100);
 
   // Malformed price=0 ask level at index 0 is skipped before reading bestPrice in estimateMarketImpact
   const dirtyBook = {

@@ -4,7 +4,7 @@
 // high-impact confirmation guard; unknown `?pair=` not-found state.
 import { $, el, developerView, openConnectModal } from '../shared/app.js';
 import { statusLine } from '../shared/status-line.js';
-import { assetMeta, usdFor, priceUsd, parsePairParam, assetSupervised, supervisionNote, isAssetVerified } from '../shared/meta.js';
+import { assetMeta, usdFor, priceUsd, parsePairParam, assetSupervised, supervisionNote, isAssetVerified, sanitizeText } from '../shared/meta.js';
 import { MOUNTS } from '../shared/book.js';
 import {
   orient, orientDisplay, mergeBook, invertBook, remaindersOf,
@@ -82,10 +82,11 @@ function setHeaderWithUnit(elNode, label, unitText) {
 function renderNotFound(root, rawPair) {
   root.textContent = '';
   document.title = 'Market not found · SeqDEX';
+  const safePair = sanitizeText(rawPair, 64) || '?';
   const card = el('section', 't-card t-pf-hero');
   card.id = 'notFoundCard';
   card.appendChild(el('h1', null, 'Market not found'));
-  card.appendChild(el('p', null, `The pair "${rawPair}" does not match any verified market or valid asset ID.`));
+  card.appendChild(el('p', null, `The pair "${safePair}" does not match any verified market or valid asset ID.`));
   const ctas = el('div', 't-pf-hero-cta');
   const browse = el('a', 't-btn cm-primary', 'Browse Markets');
   browse.href = 'index.html';
@@ -343,7 +344,7 @@ export function mountPair(root, life) {
   let canon = null;
   let inv = false;
   let canonBook = null, book = null, ticker = null;
-  let bookLoaded = false, bookError = null;
+  let bookLoaded = false, bookError = null, bookReqId = 0;
   let side = 'buy', type = 'market', busy = false, features = new Set();
   // Explicit 1% default slippage cap (never silently uncapped when cap selected!).
   let slippageCap = 1;
@@ -701,6 +702,7 @@ export function mountPair(root, life) {
 
   async function refreshBook() {
     if (!view) return;
+    const reqId = ++bookReqId;
     const v = view, c = canon;
     const opts = {
       base: c.base, quote: c.quote, basePrec: prec(c.base), quotePrec: prec(c.quote),
@@ -720,7 +722,7 @@ export function mountPair(root, life) {
         offers = [...ab, ...ba];
         opts.remainders = remaindersOf([...fab, ...fba]);
       }
-      if (view !== v || !life.alive) return;
+      if (reqId !== bookReqId || view !== v || !life.alive) return;
       bookError = null;
       bookLoaded = true;
       paintBookError();
@@ -733,7 +735,7 @@ export function mountPair(root, life) {
       if (viewMode === 'depth') drawDepth();
       tether();
     } catch (e) {
-      if (view !== v || !life.alive) return;
+      if (reqId !== bookReqId || view !== v || !life.alive) return;
       bookError = (e && e.message) || 'relay unreachable';
       bookLoaded = false;
       paintBookError();
@@ -957,7 +959,7 @@ export function mountPair(root, life) {
     field('fReceive', 'You receive', '', tk(recvAsset()), () => { fixed = 'receive'; resetHighImpactGuard(); tether(); });
 
     // Explicit max-slippage cap for Market orders (1% default; never silently uncapped)
-    if (type === 'market' && features.has('order-no-rest')) {
+    if (type === 'market' && connected) {
       const slipRow = el('div', 't-slip-row');
       slipRow.appendChild(el('span', 't-k', 'Max Slippage'));
       const slipBtns = el('div', 't-tabs sm');
@@ -1217,6 +1219,7 @@ export function mountPair(root, life) {
       lim = estimateLimitOrder(book, side, a.base, viewPriceAtoms, prec(view.base), prec(view.quote), {
         inv,
         canonQuotePrec: prec(canon.quote),
+        quoteAtoms: a.quote,
       });
     } catch (e) {
       blockSubmitReason = (e && e.message) || 'Invalid limit price';
@@ -1233,12 +1236,18 @@ export function mountPair(root, life) {
   async function submit() {
     if (busy) return;
     status.say('status', '');
+    if (!P.hasWallet()) { openConnectModal(); return; }
     let params;
     try {
       const a = amounts();
       const viewPriceAtoms = type !== 'market' ? priceAtoms($('fPrice').value.trim(), prec(view.quote)) : null;
       const bUsd = priceUsd(view.base), qUsd = priceUsd(view.quote);
       const refInQuote = (bUsd > 0 && qUsd > 0) ? (bUsd / qUsd) : null;
+      // Refresh live wallet features right before building capped market orders so a
+      // submit immediately after connect never misses `order-no-rest`.
+      const liveFeatures = (type === 'market' && slippageCap != null && P.account())
+        ? await P.features()
+        : features;
       params = buildCanonicalOrder({
         type, side, inv, canon,
         baseAtoms: a.base,
@@ -1250,7 +1259,7 @@ export function mountPair(root, life) {
         canonQuotePrec: prec(canon.quote),
         book, bookLoaded, bookError,
         slippageCap,
-        supportsNoRest: features.has('order-no-rest'),
+        supportsNoRest: liveFeatures.has('order-no-rest'),
         highImpactConfirmed,
         confirmedImpactPct,
         refPriceInQuote: refInQuote,
@@ -1262,7 +1271,6 @@ export function mountPair(root, life) {
         if ($('optTakeBack') && $('optTakeBack').value) params.take_back_after = Number($('optTakeBack').value);
       }
     } catch (e) { status.say('status err', e.message); return; }
-    if (!P.hasWallet()) { openConnectModal(); return; }
     busy = true; $('fGo').disabled = true;
     try {
       if (!P.account()) await P.connect();

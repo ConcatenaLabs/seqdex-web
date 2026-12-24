@@ -274,7 +274,7 @@ export function deepestMarketFor(assetHex, tickers, {
 
 export const TICKER_WORDS = Object.freeze({
   title: 'Markets',
-  search: 'Search pair, asset, issuer, or ID…',
+  search: 'Search pair, asset, or ID…',
   anchor: 'Quote',
   any: 'All',
   last: 'Last Price',

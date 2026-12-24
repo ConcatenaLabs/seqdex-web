@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import {
   sanitizeText, detectNetwork, parseRegistry, setRegistryForTest,
   parsePairParam, formatPairParam, assetSupervised, supervisionNote,
-  assetMeta, isAssetVerified, policyHex, priceUsd, usdFor, resolveAssetToken,
+  assetMeta, isAssetVerified, policyHex, priceUsd, usdFor, resolveAssetToken, assetByTicker,
 } from '../shared/meta.js';
 import { rankConnectors, ecosystemNavFor } from '../shared/app.js';
 import { allocationSlices } from '../js/portfolio-page.js';
@@ -49,10 +49,10 @@ test('detectNetwork distinguishes mainnet SEQ/Bitcoin (no testnet policyHex, no 
 
 test('unverified squatter USDX is never priced at $1, never resolved by ticker, and asset-ID routing works', () => {
   const reg = parseRegistry({
+    [SPOOF_USDX]: ['sequentia.io', 'USDX', 'Fake USDX', 8, 0, 0],
     [USDX]: ['sequentia.io', 'USDX\u200B', 'USD Stablecoin', 8, 1, 0],
     [EURX]: ['sequentia.io', 'EURX', 'Euro Regulated', 8, 1, 1],
     [UNV]: ['evil.example', 'FAKE', 'Unverified Token', 8, 0, 0],
-    [SPOOF_USDX]: ['evil.example', 'USDX', 'Fake USDX', 8, 0, 0],
   });
   setRegistryForTest(reg, { USDX: 1, EURX: 1.08, BTC: 50000, SEQ: 0.2 });
 
@@ -64,7 +64,9 @@ test('unverified squatter USDX is never priced at $1, never resolved by ticker, 
   assert.equal(priceUsd(USDX), 1);
   assert.equal(priceUsd(SPOOF_USDX), null);
   assert.equal(usdFor(SPOOF_USDX, '100000000'), null);
-  // resolveAssetToken never falls back to unverified tickers
+  // assetByTicker and resolveAssetToken ignore unverified squatters even if they claim sequentia.io!
+  assert.equal(assetByTicker('USDX', 'sequentia.io'), USDX);
+  assert.equal(assetByTicker('FAKE', null), null);
   assert.equal(resolveAssetToken('FAKE'), null);
   assert.equal(resolveAssetToken('USDX'), USDX);
   assert.equal(resolveAssetToken(UNV), UNV);

@@ -50,6 +50,7 @@
 .t-badge.sup { background: rgba(143, 184, 255, .14); color: #a9c7ff; border: 1px solid rgba(143, 184, 255, .3); cursor: help; }
 
 /* ---- Markets Table & Controls ---- */
+.t-markets { overflow: hidden; }
 .t-stats {
   display: flex; gap: 28px; align-items: flex-end; padding: 16px 18px 12px;
   flex-wrap: wrap; border-bottom: 1px solid var(--line2);
