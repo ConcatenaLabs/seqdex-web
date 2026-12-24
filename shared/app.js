@@ -53,11 +53,10 @@ export function developerView(mode) {
 }
 
 const ECOSYSTEM_NAV = [
-  ['/wallet/', 'Wallet', false, 'sequentia-web-wallet'],
-  ['/dex/', 'SeqDEX', true, null],
-  ['/pools/', 'Pools', false, null],
-  ['/explorer/', 'Explorer', false, null],
-  ['/faucet', 'Faucet', false, null],
+  ['/wallet/', 'Wallet', 'sequentia-web-wallet'],
+  ['/pools/', 'Pools', null],
+  ['/explorer/', 'Explorer', null],
+  ['/faucet', 'Faucet', null],
 ];
 
 function buildEcosystemTopbar() {
@@ -77,10 +76,9 @@ function buildEcosystemTopbar() {
 
   const ecoNav = el('nav', 'seq-topbar-nav');
   ecoNav.setAttribute('aria-label', 'Sequentia ecosystem');
-  for (const [href, label, current, target] of ECOSYSTEM_NAV) {
+  for (const [href, label, target] of ECOSYSTEM_NAV) {
     const a = el('a', 'seq-topbar-link', label);
     a.href = href;
-    if (current) a.setAttribute('aria-current', 'page');
     if (target) a.target = target;
     ecoNav.appendChild(a);
   }
