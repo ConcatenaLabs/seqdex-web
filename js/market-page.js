@@ -7,7 +7,7 @@ import { statusLine } from '../shared/status-line.js';
 import { assetMeta, usdFor, priceUsd, parsePairParam, assetSupervised, supervisionNote, isAssetVerified, sanitizeText } from '../shared/meta.js';
 import { MOUNTS } from '../shared/book.js';
 import {
-  orient, orientDisplay, mergeBook, invertBook, remaindersOf,
+  orient, orientDisplay, mergeBook, invertBook, remaindersOf, bookIncludesResting, routeOf, routeCountsOf,
   priceAtoms, amountAtoms, minFillAtoms, estimate, estimateQuote,
   estimateLimitOrder, estimateMarketImpact, buildCanonicalOrder,
 } from '../shared/market-book.js';
@@ -29,7 +29,6 @@ const RAIL_NAMES = {
   'leaf-resting': 'resting leaf', interactive: 'interactive', cross: 'cross-chain', lightning: 'Lightning',
   'leaf-maker': 'in-tree maker', 'btc-gateway': 'BTC desk',
 };
-const routeOf = (o) => (o.resting_leaf ? 'leaf' : o.pool ? 'pool' : o.covenant ? 'covenant' : o.lightning ? 'ln' : 'other');
 const BOOK_POLL_MS = 10_000;
 const DATA_POLL_MS = 10_000;
 const DEPTH_ROWS = 10;
@@ -342,6 +341,8 @@ export function createOrderTicket({
   onOpenConnect = openConnectModal,
   onRefreshWallet = refresh,
   onRefreshBook = () => {},
+  onBeginFeatureRead = () => null,
+  onSyncBookFeatures = () => false,
   onSyncSheetInert = () => {},
   fmtDisplayPrice = fmtPrice,
   precFn = prec,
@@ -880,12 +881,13 @@ export function createOrderTicket({
 
     // ---- Limit / Auction order: computed from ACTUAL rounded canonical signed price ----
     if (!busy) resetHighImpactGuard();
-    if (!book || !a || !(a.base > 0n)) { updateGoDisabled(); return; }
+    if (!a || !(a.base > 0n)) { updateGoDisabled(); return; }
     let viewPriceAtoms;
     try { viewPriceAtoms = priceAtoms(byId('fPrice').value.trim(), precFn(view.quote)); } catch { updateGoDisabled(); return; }
+    const liveBook = book && bookLoaded && !bookError ? book : null;
     let lim;
     try {
-      lim = estimateLimitOrder(book, side, a.base, viewPriceAtoms, precFn(view.base), precFn(view.quote), {
+      lim = estimateLimitOrder(liveBook, side, a.base, viewPriceAtoms, precFn(view.base), precFn(view.quote), {
         inv,
         canonQuotePrec: precFn(canon.quote),
         quoteAtoms: a.quote,
@@ -896,8 +898,8 @@ export function createOrderTicket({
       updateGoDisabled();
       return;
     }
-    if (lim.fillsNowBase > 0n) line('Fills now', amt(lim.fillsNowBase, view.base));
-    if (lim.restsBase > 0n && !(byId('optNoRest') && byId('optNoRest').checked)) line('Rests on the book', amt(lim.restsBase, view.base));
+    if (liveBook && lim.fillsNowBase > 0n) line('Fills now', amt(lim.fillsNowBase, view.base));
+    if (liveBook && lim.restsBase > 0n && !(byId('optNoRest') && byId('optNoRest').checked)) line('Rests on the book', amt(lim.restsBase, view.base));
     line(side === 'buy' ? 'You pay at most' : 'You receive at least', amt(lim.totalQuote, view.quote));
     updateGoDisabled();
   }
@@ -977,19 +979,6 @@ export function createOrderTicket({
         if (myAccountKey) lastAccountKey = myAccountKey;
       }
 
-      // Refresh live wallet features right before building capped market orders so a
-      // submit immediately after connect never misses `order-no-rest`.
-      let liveFeatures = features;
-      if (type === 'market' && slippageCap != null && provider.account()) {
-        const read = typeof provider.tryFeatures === 'function'
-          ? await provider.tryFeatures()
-          : await provider.features();
-        if (!stillOwnedBeforeDispatch()) {
-          if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
-          return;
-        }
-        if (read !== null) liveFeatures = read;
-      }
       if (!(await provider.supports('placeOrder'))) {
         if (!stillOwnedBeforeDispatch()) {
           if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
@@ -1002,8 +991,26 @@ export function createOrderTicket({
         return;
       }
 
-      // Re-read the latest live book and recompute amounts immediately before dispatch
-      // so a book error or price-impact shift during capability checks is never ignored.
+      // Refresh live wallet features immediately before reading the book so no
+      // await separates fresh capability validation from order construction.
+      let liveFeatures = features;
+      if (type === 'market' && provider.account()) {
+        const featToken = onBeginFeatureRead();
+        const read = typeof provider.tryFeatures === 'function'
+          ? await provider.tryFeatures()
+          : await provider.features();
+        if (!stillOwnedBeforeDispatch()) {
+          if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
+          return;
+        }
+        const eligChanged = onSyncBookFeatures(read, featToken);
+        if (read !== null) liveFeatures = read;
+        if (eligChanged) {
+          status.say('status err', 'Order book eligibility changed. Review the updated quote and submit again.');
+          return;
+        }
+      }
+
       const { book, bookLoaded, bookError } = getBookState();
       const a = amounts();
       const bUsd = priceUsdFn(view.base), qUsd = priceUsdFn(view.quote);
@@ -1214,7 +1221,18 @@ export function mountPair(root, life) {
   let intervalKey = store.get(INT_KEY, '1H'), chartType = store.get(TYPE_KEY, 'candles');
   const shown = new Set(store.get(IND_KEY, INDICATORS.filter((i) => i.on).map((i) => i.key)));
   let groupStep = null, ordTab = 'open', lastCandle = null, lastTradeDir = 0;
-  let dev = false, route = 'one', offersAll = [], lastTrades = [];
+  const pageAccountKeyOf = () => {
+    const acc = P.account();
+    if (!acc || !acc.address) return null;
+    const conn = typeof P.activeConnector === 'function' && P.activeConnector();
+    return (conn && conn.id ? conn.id + ':' : '') + String(acc.address);
+  };
+  let dev = developerView(state.mode), route = 'one', offersAll = [], lastTrades = [];
+  let hasBookOffers = false, lastRemainders = new Map(), lastPools = false, lastBookElig = null;
+  let lastAccountKey = pageAccountKeyOf();
+  let lastKnownFeatures = lastAccountKey ? new Set(state.features || []) : new Set();
+  let lastStoreFeaturesKey = [...(state.features || [])].sort().join(',');
+  let featSeq = 0, poolSeq = 0, lastAppliedElig = null;
 
   const fmtDisplayPrice = (p) => {
     if (p == null || !(p > 0) || !Number.isFinite(p)) return '—';
@@ -1406,7 +1424,8 @@ export function mountPair(root, life) {
     canon = orient(p.base, p.quote, tk, isAssetVerified);
     inv = canon.base !== view.base;
     canonBook = book = ticker = null; groupStep = null; lastCandle = null; lastTradeDir = 0;
-    route = 'one'; offersAll = []; lastTrades = [];
+    route = 'one'; offersAll = []; lastTrades = []; hasBookOffers = false; lastRemainders = new Map();
+    lastAppliedElig = null;
     bookLoaded = false; bookError = null;
     const u = new URL(location.href); u.searchParams.set('pair', pairParam(view.base, view.quote));
     if (push) history.pushState(null, '', u); else history.replaceState(null, '', u);
@@ -1425,6 +1444,9 @@ export function mountPair(root, life) {
     for (const id of ['hAmount', 'htAmount']) setHeaderWithUnit($(id), 'Amount', tk(view.base));
     setHeaderWithUnit($('hTotal'), 'Total', priceUsd(view.quote) > 0 ? 'USD' : tk(view.quote));
     for (const id of ['asks', 'bids', 'spread', 'trades']) $(id).textContent = '';
+    $('groupStep').textContent = '';
+    depthChart.setBook([], []);
+    drawRoutes();
     $('bookErrBar').hidden = true;
     renderFavState();
     renderHeaderBadges();
@@ -1555,15 +1577,76 @@ export function mountPair(root, life) {
     bar.appendChild(retry);
   }
 
+  function bookEligOf() {
+    const isDev = developerView(state.mode);
+    const accKey = pageAccountKeyOf() || '';
+    const featList = [...(state.features || [])].sort().join(',');
+    return `${isDev ? 1 : 0}|${accKey ? 1 : 0}|${accKey}|${featList}`;
+  }
+
+  function applyBook(offers, { remainders = lastRemainders, pools = lastPools, features = lastKnownFeatures, silentTicket = false } = {}) {
+    if (!view || !canon) return;
+    const isDev = developerView(state.mode);
+    const connected = !!P.account();
+    const activeRoute = isDev ? route : 'one';
+    const effectivePools = connected && !!pools;
+    const effectiveResting = bookIncludesResting({ dev: isDev, route: activeRoute, connected, features });
+    const appliedElig = `${isDev ? 1 : 0}|${activeRoute}|${effectivePools ? 1 : 0}|${effectiveResting ? 1 : 0}`;
+    if (lastAppliedElig !== null && appliedElig !== lastAppliedElig) groupStep = null;
+    lastAppliedElig = appliedElig;
+    const opts = {
+      base: canon.base, quote: canon.quote, basePrec: prec(canon.base), quotePrec: prec(canon.quote),
+      remainders,
+      pools: effectivePools,
+      resting: effectiveResting,
+    };
+    const filtered = activeRoute === 'one' ? offers : offers.filter((o) => routeOf(o) === activeRoute);
+    canonBook = mergeBook(filtered, opts);
+    book = inv ? invertBook(canonBook) : canonBook;
+    paintBook();
+    if (viewMode === 'depth') drawDepth();
+    if (!silentTicket) ticket.onBookUpdate();
+  }
+
+  function resetAccountCaps(nextKey, nextStoreFeatures = null) {
+    poolSeq++;
+    featSeq++;
+    lastAccountKey = nextKey;
+    lastPools = false;
+    lastKnownFeatures = nextKey && nextStoreFeatures ? new Set(nextStoreFeatures) : new Set();
+  }
+
   async function refreshBook() {
     if (!view) return;
     const reqId = ++bookReqId;
     const v = view, c = canon;
-    const opts = {
-      base: c.base, quote: c.quote, basePrec: prec(c.base), quotePrec: prec(c.quote),
-      pools: await P.supports('dexFillPool').catch(() => false),
-    };
+    const accKeyAtStart = pageAccountKeyOf();
+    if (accKeyAtStart !== lastAccountKey) {
+      resetAccountCaps(accKeyAtStart);
+    }
+    const myPoolSeq = ++poolSeq;
+    const myFeatSeq = ++featSeq;
+    const [poolsOk, liveFeatures] = await Promise.all([
+      accKeyAtStart ? P.supports('dexFillPool').catch(() => false) : false,
+      accKeyAtStart ? (typeof P.tryFeatures === 'function' ? P.tryFeatures() : P.features()).catch(() => null) : null,
+    ]);
+    if (reqId !== bookReqId || view !== v || !life.alive) return;
+    const capAccKey = pageAccountKeyOf();
+    const capSame = capAccKey === accKeyAtStart;
+    if (!capSame) {
+      resetAccountCaps(capAccKey);
+    } else {
+      lastAccountKey = capAccKey;
+      if (myPoolSeq === poolSeq) lastPools = !!capAccKey && !!poolsOk;
+      if (myFeatSeq === featSeq && liveFeatures !== null) lastKnownFeatures = new Set(liveFeatures);
+    }
+    dev = developerView(state.mode);
+    if (hasBookOffers) {
+      drawRoutes();
+      applyBook(offersAll, { remainders: lastRemainders, pools: lastPools, features: lastKnownFeatures });
+    }
     let offers = [];
+    let remainders = new Map();
     try {
       if (c.quote === 'BTC') {
         offers = await bookOffers('ln', c.base, c.quote);
@@ -1575,19 +1658,24 @@ export function mountPair(root, life) {
           relayList('chain', c.quote, c.base, 'fills'),
         ]);
         offers = [...ab, ...ba];
-        opts.remainders = remaindersOf([...fab, ...fba]);
+        remainders = remaindersOf([...fab, ...fba]);
       }
       if (reqId !== bookReqId || view !== v || !life.alive) return;
+      const liveAccKey = pageAccountKeyOf();
+      const sameAccount = capSame && liveAccKey === accKeyAtStart;
       bookError = null;
       bookLoaded = true;
       paintBookError();
       offersAll = offers;
+      hasBookOffers = true;
+      lastRemainders = remainders;
+      if (!sameAccount) {
+        resetAccountCaps(liveAccKey);
+      }
+      dev = developerView(state.mode);
       drawRoutes();
-      canonBook = mergeBook(route === 'one' ? offers : offers.filter((o) => routeOf(o) === route), opts);
-      book = inv ? invertBook(canonBook) : canonBook;
-      paintBook();
-      if (viewMode === 'depth') drawDepth();
-      ticket.onBookUpdate();
+      applyBook(offers, { remainders, pools: lastPools, features: lastKnownFeatures });
+      if (!sameAccount) refreshBook();
     } catch (e) {
       if (reqId !== bookReqId || view !== v || !life.alive) return;
       bookError = (e && e.message) || 'relay unreachable';
@@ -1608,8 +1696,8 @@ export function mountPair(root, life) {
     const m = new Map();
     for (const l of levels) {
       const p = Number(((up ? Math.ceil(l.price / step - 1e-9) : Math.floor(l.price / step + 1e-9)) * step).toPrecision(12));
-      const g = m.get(p) || { price: p, size: 0n, total: 0n, orders: 0 };
-      g.size += l.size; g.total += l.total; g.orders += l.orders; m.set(p, g);
+      const g = m.get(p) || { price: p, size: 0n, total: 0n, orders: 0, restingOrders: 0 };
+      g.size += l.size; g.total += l.total; g.orders += l.orders; g.restingOrders += (l.restingOrders || 0); m.set(p, g);
     }
     return [...m.values()].sort((a, b) => (up ? a.price - b.price : b.price - a.price));
   }
@@ -1617,9 +1705,12 @@ export function mountPair(root, life) {
   function paintBook() {
     const best = book.best.ask ?? book.best.bid;
     const sel = $('groupStep');
-    if (groupStep == null && best) {
-      const steps = stepsFor(best);
+    if (!best) {
+      groupStep = null;
       sel.textContent = '';
+    } else if (groupStep == null) {
+      sel.textContent = '';
+      const steps = stepsFor(best);
       for (const s of steps) {
         const o = el('option', null, fmtStep(s));
         o.value = String(s);
@@ -1639,12 +1730,18 @@ export function mountPair(root, life) {
 
     const row = (l, depth, cls) => {
       const r = el('div', 'row ' + cls);
-      r.appendChild(el('span', null, fmtDisplayPrice(l.price)));
+      const pCell = el('span', dev && l.restingOrders > 0 ? 'p-cell has-leaf' : 'p-cell');
+      pCell.appendChild(el('span', 'p-val', fmtDisplayPrice(l.price)));
+      if (dev && l.restingOrders > 0) pCell.appendChild(el('i', 't-leaf-tag', 'leaf'));
+      r.appendChild(pCell);
       r.appendChild(el('span', null, fmtMagnitude(l.size, prec(view.base))));
       const u = hasQuoteUsd ? usdFor(view.quote, l.total) : null;
       r.appendChild(el('span', null, u != null ? '$' + fmtUsd(u, u < 10 ? 2 : 0) : fmtMagnitude(l.total, prec(view.quote))));
       const bar = el('i', 'bar'); bar.style.width = (Number(depth) / max * 100).toFixed(1) + '%'; r.appendChild(bar);
-      r.title = l.orders + (l.orders === 1 ? ' order' : ' orders') + ' · Click to set Limit price';
+      const leafNote = dev && l.restingOrders > 0
+        ? ` (${l.restingOrders} resting ${l.restingOrders === 1 ? 'leaf' : 'leaves'})`
+        : '';
+      r.title = l.orders + (l.orders === 1 ? ' order' : ' orders') + leafNote + ' · Click to set Limit price';
       r.onclick = () => ticket.onBookRowClick(l.price);
       return r;
     };
@@ -1700,23 +1797,56 @@ export function mountPair(root, life) {
   function drawRoutes() {
     const box = $('routeChips');
     box.hidden = !dev;
-    if (!dev) { route = 'one'; return; }
-    const n = { covenant: 0, leaf: 0, pool: 0, ln: 0 };
-    for (const o of offersAll) { const r = routeOf(o); if (r in n) n[r]++; }
+    if (!dev || !canon) { route = 'one'; return; }
+    const n = routeCountsOf(offersAll, {
+      base: canon.base, quote: canon.quote, basePrec: prec(canon.base), quotePrec: prec(canon.quote),
+      remainders: lastRemainders, pools: lastPools,
+    });
+    if (route !== 'one' && !n[route]) {
+      route = 'one';
+      groupStep = null;
+    }
     box.textContent = '';
     for (const [k, label] of [['one', 'Settles in one step'], ['covenant', 'On-chain covenant'], ['leaf', 'Resting leaf'], ['pool', 'Pools'], ['ln', 'Lightning']]) {
       if (k === 'ln' ? canon.quote !== 'BTC' : k !== 'one' && canon.quote === 'BTC') continue;
       const b = el('button', 'r-' + k, k === 'one' ? label : label + ' ' + n[k]); b.type = 'button';
       b.setAttribute('aria-pressed', route === k ? 'true' : 'false');
       b.disabled = k !== 'one' && !n[k];
-      b.onclick = () => { route = k; groupStep = null; refreshBook(); };
+      b.onclick = () => {
+        route = k;
+        groupStep = null;
+        drawRoutes();
+        if (hasBookOffers) applyBook(offersAll);
+        refreshBook();
+      };
       box.appendChild(b);
     }
   }
   function readMode() {
     const was = dev;
     dev = developerView(state.mode);
-    if (dev !== was && view) { drawRoutes(); paintTrades(lastTrades); if (!dev) refreshBook(); }
+    const curAccKey = pageAccountKeyOf();
+    const storeFeatKey = [...(state.features || [])].sort().join(',');
+    if (curAccKey !== lastAccountKey) {
+      resetAccountCaps(curAccKey, state.features);
+      lastStoreFeaturesKey = storeFeatKey;
+    } else if (curAccKey && storeFeatKey !== lastStoreFeaturesKey) {
+      featSeq++;
+      lastKnownFeatures = new Set(state.features || []);
+      lastStoreFeaturesKey = storeFeatKey;
+    }
+    const elig = bookEligOf();
+    const eligChanged = lastBookElig !== null && elig !== lastBookElig;
+    lastBookElig = elig;
+    if (dev !== was && view) {
+      paintTrades(lastTrades);
+    }
+    if ((dev !== was || eligChanged) && view) {
+      groupStep = null;
+      drawRoutes();
+      if (hasBookOffers) applyBook(offersAll);
+      refreshBook();
+    }
   }
 
   // ---- Order ticket ----
@@ -1728,6 +1858,16 @@ export function mountPair(root, life) {
     getWalletState: () => state,
     isAlive: () => life.alive,
     onRefreshBook: refreshBook,
+    onBeginFeatureRead: () => ({ seq: ++featSeq, elig: lastAppliedElig }),
+    onSyncBookFeatures: (liveFeatures, token) => {
+      // Only commit live features if no newer capability read landed while tryFeatures() was pending.
+      if (liveFeatures !== null && token && token.seq === featSeq) {
+        lastKnownFeatures = new Set(liveFeatures);
+      }
+      const beforeElig = token ? token.elig : lastAppliedElig;
+      if (hasBookOffers) applyBook(offersAll, { features: lastKnownFeatures, silentTicket: true });
+      return beforeElig !== null && lastAppliedElig !== beforeElig;
+    },
     onSyncSheetInert: syncSheetInert,
     fmtDisplayPrice,
   });

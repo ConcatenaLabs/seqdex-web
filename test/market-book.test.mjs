@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { orient, mergeBook, rowOf, remaindersOf, priceAtoms, amountAtoms, estimate } from '../shared/market-book.js';
+import { orient, mergeBook, rowOf, remaindersOf, priceAtoms, amountAtoms, estimate, bookIncludesResting } from '../shared/market-book.js';
 
 const G = 'aa'.repeat(32), U = 'bb'.repeat(32), S = 'cc'.repeat(32);
 const tick = { [G]: 'GOLD', [U]: 'USDX', [S]: 'tSEQ', BTC: 'BTC' };
@@ -85,19 +85,149 @@ test('the form\'s estimate walks the levels from the best', () => {
   assert.equal(estimate(book, 'sell', 1n).short, true);
 });
 
-test('a resting order is one more order of its market, at what its coin holds', () => {
+test('a resting order is excluded by default and included only when resting is enabled, at what its coin holds', () => {
   const A = 'aa'.repeat(32), B = 'bb'.repeat(32);
   const ask = { offer_id: 'r', offer_asset: A, want_asset: B, offer_amount: '600000', _active: '400000',
     resting_leaf: { rate_num: '2', rate_den: '1', value: '400000', coin: 'e2'.repeat(32) } };
   const bid = { offer_id: 'q', offer_asset: B, want_asset: A, offer_amount: '1000000',
     resting_leaf: { rate_num: '1', rate_den: '4', value: '800000', coin: 'e3'.repeat(32) } };
   const opts = { base: A, quote: B, basePrec: 0, quotePrec: 0 };
-  assert.deepEqual(rowOf(ask, opts), { side: 'ask', size: 400000n, total: 800000n, price: 2, id: 'r' });
-  assert.deepEqual(rowOf(bid, opts), { side: 'bid', size: 200000n, total: 800000n, price: 4, id: 'q' });
-  assert.equal(rowOf({ ...ask, _active: '0' }, opts), null);
-  const book = mergeBook([ask, bid], opts);
+  // Default (user mode / disconnected): resting leaf orders are not listed.
+  assert.equal(rowOf(ask, opts), null);
+  assert.equal(rowOf(bid, opts), null);
+  assert.equal(rowOf({ offer_id: 'rc', offer_asset: A, want_asset: B, offer_amount: '600000', restingLeaf: { rate_num: '2', rate_den: '1', value: '400000' } }, opts), null);
+  // Enabled (developer view or wallet advertising user-mode resting fills): listed at active size.
+  const devOpts = { ...opts, resting: true };
+  assert.deepEqual(rowOf(ask, devOpts), { side: 'ask', size: 400000n, total: 800000n, price: 2, id: 'r' });
+  assert.deepEqual(rowOf(bid, devOpts), { side: 'bid', size: 200000n, total: 800000n, price: 4, id: 'q' });
+  assert.equal(rowOf({ ...ask, _active: '0' }, devOpts), null);
+  const book = mergeBook([ask, bid], devOpts);
   assert.equal(book.best.ask, 2);
   assert.equal(book.best.bid, 4);
+  assert.equal(book.asks[0].restingOrders, 1);
+  assert.equal(book.bids[0].restingOrders, 1);
+});
+
+test('bookIncludesResting excludes resting leaves in user mode and when disconnected, and includes them in developer view', async () => {
+  const { developerView } = await import('../shared/app.js');
+  // Disconnected in default view: false (never mislead unauthenticated visitors).
+  assert.equal(bookIncludesResting({ dev: developerView(null), connected: false, features: new Set() }), false);
+  // Connected in user mode with extension capabilities: 'resting-orders' is dev-mode-only -> false!
+  assert.equal(bookIncludesResting({
+    dev: developerView('user'),
+    connected: true,
+    features: new Set(['orders', 'leaves', 'resting-orders', 'order-no-rest']),
+  }), false);
+  // Connected in user mode with Sequentia Core or web wallet default capabilities -> false!
+  assert.equal(bookIncludesResting({ dev: developerView('user'), connected: true, features: new Set(['sequentia-core']) }), false);
+  assert.equal(bookIncludesResting({ dev: developerView('user'), connected: true, features: new Set(['orders', 'balances-total']) }), false);
+  // User mode requesting route 'leaf' directly still stays false.
+  assert.equal(bookIncludesResting({ dev: false, route: 'leaf', connected: true, features: new Set(['market-resting-leaves']) }), false);
+  // Connected in user mode with explicit user-mode resting-leaf market capability -> true.
+  assert.equal(bookIncludesResting({ dev: developerView('user'), connected: true, features: new Set(['market-resting-leaves']) }), true);
+  assert.equal(bookIncludesResting({ dev: false, connected: true, features: ['market-resting-leaves'] }), true);
+  // Disconnected even with stale features -> false.
+  assert.equal(bookIncludesResting({ dev: false, connected: false, features: new Set(['market-resting-leaves']) }), false);
+  // Developer view (developerView('developer') === true) continues showing resting leaf orders.
+  assert.equal(developerView('developer'), true);
+  assert.equal(bookIncludesResting({ dev: developerView('developer'), route: 'one', connected: true, features: new Set(['resting-orders']) }), true);
+  assert.equal(bookIncludesResting({ dev: developerView('developer'), route: 'leaf', connected: false, features: new Set() }), true);
+});
+
+test('user mode hides untakeable resting leaf orders from rows, spread, inverted book, and market preview while keeping covenant orders', async () => {
+  const { estimateMarketImpact, estimateLimitOrder, invertBook, buildCanonicalOrder } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const restingAsk = {
+    offer_id: 'rl-ask', offer_asset: G, want_asset: U, offer_amount: String(2n * ONE), _active: String(2n * ONE), expires_at_unix: '0',
+    resting_leaf: { rate_num: '4000', rate_den: '1', value: String(2n * ONE), coin: 'a1'.repeat(32) },
+  };
+  const restingBid = {
+    offer_id: 'rl-bid', offer_asset: U, want_asset: G, offer_amount: String(3990n * ONE), _active: String(3990n * ONE), expires_at_unix: '0',
+    resting_leaf: { rate_num: '1', rate_den: '3990', value: String(3990n * ONE), coin: 'a2'.repeat(32) },
+  };
+  const covAsk = cov(G, U, Number(3n * ONE), 4100, 1, { txid: 'c1'.repeat(32) });
+  const interactive = { offer_id: 'int-1', offer_asset: G, want_asset: U, offer_amount: String(ONE), same_chain: {} };
+  const allOffers = [restingAsk, restingBid, covAsk, interactive];
+  const baseOpts = { base: G, quote: U, basePrec: 8, quotePrec: 8 };
+
+  // User mode (resting: false): resting leaf orders excluded, covenant ask kept, interactive excluded.
+  const userBook = mergeBook(allOffers, {
+    ...baseOpts,
+    resting: bookIncludesResting({ dev: false, connected: true, features: new Set(['resting-orders', 'orders']) }),
+  });
+  assert.equal(userBook.asks.length, 1);
+  assert.equal(userBook.asks[0].price, 4100);
+  assert.equal(userBook.asks[0].size, 3n * ONE);
+  assert.equal(userBook.asks[0].restingOrders, 0);
+  assert.equal(userBook.bids.length, 0);
+  assert.equal(userBook.best.ask, 4100);
+  assert.equal(userBook.best.bid, null);
+
+  // Market buy preview quotes the covenant ask (4100), never the hidden resting ask (4000).
+  const userBuyImp = estimateMarketImpact(userBook, 'buy', 1n * ONE, 8, 8);
+  assert.equal(userBuyImp.bestPrice, 4100);
+  assert.equal(userBuyImp.avgPrice, 4100);
+  // Limit buy at 4050 rests whole in user mode instead of falsely promising immediate fill against resting leaf at 4000.
+  const userLim = estimateLimitOrder(userBook, 'buy', 1n * ONE, 4050n * ONE, 8, 8);
+  assert.equal(userLim.fillsNowBase, 0n);
+  assert.equal(userLim.restsBase, 1n * ONE);
+  // Market sell in user mode fails closed (no bids once resting bid is filtered out).
+  assert.throws(() => buildCanonicalOrder({
+    type: 'market', side: 'sell', inv: false, canon: { base: G, quote: U },
+    baseAtoms: 1n * ONE, quoteAtoms: 0n,
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: userBook, bookLoaded: true, slippageCap: 1, supportsNoRest: true,
+  }), /No liquidity/);
+
+  // Resting-only book in user mode / disconnected is completely empty.
+  const restingOnlyUser = mergeBook([restingAsk, restingBid], { ...baseOpts, resting: false });
+  assert.deepEqual(restingOnlyUser.asks, []);
+  assert.deepEqual(restingOnlyUser.bids, []);
+  assert.deepEqual(restingOnlyUser.best, { ask: null, bid: null });
+
+  // Developer mode (resting: true): both resting leaf orders and covenant order appear, badged via restingOrders.
+  const devBook = mergeBook(allOffers, {
+    ...baseOpts,
+    resting: bookIncludesResting({ dev: true, connected: true, features: new Set(['resting-orders', 'orders']) }),
+  });
+  assert.equal(devBook.asks.length, 2);
+  assert.equal(devBook.asks[0].price, 4000);
+  assert.equal(devBook.asks[0].restingOrders, 1);
+  assert.equal(devBook.asks[1].price, 4100);
+  assert.equal(devBook.asks[1].restingOrders, 0);
+  assert.equal(devBook.bids.length, 1);
+  assert.equal(devBook.bids[0].price, 3990);
+  assert.equal(devBook.bids[0].restingOrders, 1);
+  assert.equal(devBook.best.ask, 4000);
+  assert.equal(devBook.best.bid, 3990);
+  // Inverted book preserves restingOrders badge counts.
+  const devInv = invertBook(devBook);
+  assert.equal(devInv.asks[0].restingOrders, 1);
+  assert.equal(devInv.bids[0].restingOrders, 1);
+  assert.equal(devInv.bids[1].restingOrders, 0);
+  // Developer market buy preview sees the resting ask at 4000.
+  const devBuyImp = estimateMarketImpact(devBook, 'buy', 1n * ONE, 8, 8);
+  assert.equal(devBuyImp.bestPrice, 4000);
+  assert.equal(devBuyImp.avgPrice, 4000);
+});
+
+test('routeCountsOf counts only valid, unexpired, active offers per route for developer chips', async () => {
+  const { routeCountsOf } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const nowSec = 1_700_000_000;
+  const validResting = {
+    offer_id: 'r-ok', offer_asset: G, want_asset: U, offer_amount: String(ONE), _active: String(ONE), expires_at_unix: String(nowSec + 60),
+    resting_leaf: { rate_num: '4000', rate_den: '1', value: String(ONE), coin: 'a1'.repeat(32) },
+  };
+  const zeroActiveResting = { ...validResting, offer_id: 'r-zero', _active: '0' };
+  const expiredResting = { ...validResting, offer_id: 'r-exp', expires_at_unix: String(nowSec - 1) };
+  const validCov = cov(G, U, Number(ONE), 4100, 1, { txid: 'c1'.repeat(32) });
+  const interactive = { offer_id: 'int-1', offer_asset: G, want_asset: U, offer_amount: String(ONE), same_chain: {} };
+  const counts = routeCountsOf(
+    [validResting, zeroActiveResting, expiredResting, validCov, interactive],
+    { base: G, quote: U, basePrec: 8, quotePrec: 8, nowSec },
+  );
+  assert.deepEqual(counts, { covenant: 1, leaf: 1, pool: 0, ln: 0 });
 });
 
 test('a book read the other way round: asks become bids at the inverse price, sizes swap', async () => {

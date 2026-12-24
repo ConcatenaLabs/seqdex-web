@@ -171,6 +171,8 @@ function makeHarness({
   let walletState = { held, spendable: held, features: new Set(features) };
   let refreshWalletCalls = 0;
   let refreshBookCalls = 0;
+  let beginFeatureReadImpl = () => null;
+  let syncBookFeaturesImpl = () => false;
 
   let connectImpl = async () => connectedAcc;
   let tryFeaturesImpl = async () => new Set(walletState.features);
@@ -208,6 +210,8 @@ function makeHarness({
     getDoc: () => dom.doc,
     onRefreshWallet: () => { refreshWalletCalls++; },
     onRefreshBook: () => { refreshBookCalls++; },
+    onBeginFeatureRead: () => beginFeatureReadImpl(),
+    onSyncBookFeatures: (f, t) => syncBookFeaturesImpl(f, t),
     fmtDisplayPrice: (p) => String(p),
     precFn: () => 8,
     tkFn: (h) => labels[h] || h,
@@ -250,6 +254,8 @@ function makeHarness({
       ticket.resetForPair();
     },
     setAlive: (v) => { alive = v; },
+    setBeginFeatureRead: (fn) => { beginFeatureReadImpl = fn; },
+    setSyncBookFeatures: (fn) => { syncBookFeaturesImpl = fn; },
   };
 }
 
@@ -786,4 +792,135 @@ test('failed capability read returns null from tryFeatures while features() stay
   failCaps = false;
   const f1 = await P.tryFeatures();
   assert.deepEqual([...f1].sort(), ['order-no-rest', 'order-post-only']);
+});
+
+test('order ticket market preview ignores untakeable resting leaf orders in user mode and quotes them in developer mode', async () => {
+  const { mergeBook, bookIncludesResting } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const textOf = (el) => [el.textContent, ...el._walk().map((n) => n.textContent)].filter(Boolean).join(' ');
+  // Resting leaf ask at 0.19 USDX/tSEQ, covenant ask at 0.20 USDX/tSEQ (matching ref price 0.2).
+  const restingAsk = {
+    offer_id: 'rl-1', offer_asset: TSEQ, want_asset: USDX, offer_amount: String(100n * ONE), _active: String(100n * ONE), expires_at_unix: '0',
+    resting_leaf: { rate_num: '19', rate_den: '100', value: String(100n * ONE), coin: 'ab'.repeat(32) },
+  };
+  const covAsk = {
+    offer_id: 'cov-1', offer_asset: TSEQ, want_asset: USDX, offer_amount: String(100n * ONE), expires_at_unix: '0',
+    covenant: { rate_num: '20', rate_den: '100', covenant_txid: 'cd'.repeat(32), covenant_vout: 0 },
+  };
+  const opts = { base: TSEQ, quote: USDX, basePrec: 8, quotePrec: 8 };
+
+  // 1) Resting-only book in user mode -> ticket shows "No sellers right now" and disables submit.
+  const h = makeHarness({
+    book: mergeBook([restingAsk], {
+      ...opts,
+      resting: bookIncludesResting({ dev: false, connected: true, features: new Set(['resting-orders', 'order-no-rest']) }),
+    }),
+    features: ['resting-orders', 'order-no-rest'],
+  });
+  const { dom, ticket } = h;
+  assert.match(textOf(dom.byId('fEstimate')), /No sellers right now/);
+  assert.equal(dom.byId('fGo').disabled, true);
+
+  // 2) Mixed book (resting ask at 0.19 + covenant ask at 0.20) in user mode -> quotes covenant price 0.20 (2 USDX -> 10 tSEQ).
+  h.setBookState({
+    book: mergeBook([restingAsk, covAsk], {
+      ...opts,
+      resting: bookIncludesResting({ dev: false, connected: true, features: new Set(['resting-orders', 'order-no-rest']) }),
+    }),
+  });
+  ticket.onBookUpdate();
+  dom.byId('fPay').value = '2';
+  dom.byId('fPay').dispatchEvent('input');
+  assert.equal(dom.byId('fReceive').value, '10');
+  assert.match(textOf(dom.byId('fEstimate')), /0\.2 USDX/);
+  assert.equal(dom.byId('fGo').disabled, false);
+
+  // 3) Switching to developer view includes the resting ask at 0.19 (1.9 USDX -> 10 tSEQ).
+  h.setBookState({
+    book: mergeBook([restingAsk, covAsk], {
+      ...opts,
+      resting: bookIncludesResting({ dev: true, connected: true, features: new Set(['resting-orders', 'order-no-rest']) }),
+    }),
+  });
+  ticket.onBookUpdate();
+  dom.byId('fPay').value = '1.9';
+  dom.byId('fPay').dispatchEvent('input');
+  assert.equal(dom.byId('fReceive').value, '10');
+  assert.match(textOf(dom.byId('fEstimate')), /0\.19 USDX/);
+  assert.equal(dom.byId('fGo').disabled, false);
+});
+
+test('revoking market-resting-leaves during market submit revalidates the book and blocks submitting against untakeable resting orders', async () => {
+  const { mergeBook, bookIncludesResting } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const restingAsk = {
+    offer_id: 'rl-only', offer_asset: TSEQ, want_asset: USDX, offer_amount: String(100n * ONE), _active: String(100n * ONE), expires_at_unix: '0',
+    resting_leaf: { rate_num: '20', rate_den: '100', value: String(100n * ONE), coin: 'ef'.repeat(32) },
+  };
+  const opts = { base: TSEQ, quote: USDX, basePrec: 8, quotePrec: 8 };
+  const h = makeHarness({
+    book: mergeBook([restingAsk], { ...opts, resting: true }),
+    features: ['market-resting-leaves', 'order-no-rest'],
+  });
+  const { dom, ticket } = h;
+  h.setSyncBookFeatures((liveFeatures) => {
+    h.setBookState({
+      book: mergeBook([restingAsk], {
+        ...opts,
+        resting: bookIncludesResting({ dev: false, connected: true, features: liveFeatures }),
+      }),
+    });
+  });
+
+  // Preview initially sees resting ask because wallet advertised market-resting-leaves.
+  dom.byId('fPay').value = '2';
+  dom.byId('fPay').dispatchEvent('input');
+  assert.equal(dom.byId('fReceive').value, '10');
+  assert.equal(dom.byId('fGo').disabled, false);
+
+  // Wallet revokes market-resting-leaves before submit dispatches.
+  h.setTryFeatures(async () => new Set(['order-no-rest']));
+  await ticket.submit();
+  assert.equal(h.placeOrderCalls.length, 0, 'placeOrder must not fire after resting-leaf capability is revoked');
+  assert.match(dom.byId('fStatus').textContent, /No liquidity/);
+});
+
+test('revoking market-resting-leaves when a worse covenant ask remains aborts submit instead of silently repricing', async () => {
+  const { mergeBook, bookIncludesResting } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const restingAsk = {
+    offer_id: 'rl-best', offer_asset: TSEQ, want_asset: USDX, offer_amount: String(100n * ONE), _active: String(100n * ONE), expires_at_unix: '0',
+    resting_leaf: { rate_num: '19', rate_den: '100', value: String(100n * ONE), coin: 'ef'.repeat(32) },
+  };
+  const covAsk = {
+    offer_id: 'cov-worse', offer_asset: TSEQ, want_asset: USDX, offer_amount: String(100n * ONE), expires_at_unix: '0',
+    covenant: { rate_num: '20', rate_den: '100', covenant_txid: 'ab'.repeat(32), covenant_vout: 0 },
+  };
+  const opts = { base: TSEQ, quote: USDX, basePrec: 8, quotePrec: 8 };
+  const h = makeHarness({
+    book: mergeBook([restingAsk, covAsk], { ...opts, resting: true }),
+    features: ['market-resting-leaves', 'order-no-rest'],
+  });
+  const { dom, ticket } = h;
+  let lastElig = true;
+  h.setBeginFeatureRead(() => ({ elig: lastElig }));
+  h.setSyncBookFeatures((liveFeatures, token) => {
+    const nextElig = bookIncludesResting({ dev: false, connected: true, features: liveFeatures });
+    lastElig = nextElig;
+    h.setBookState({ book: mergeBook([restingAsk, covAsk], { ...opts, resting: nextElig }) });
+    return token.elig !== nextElig;
+  });
+
+  // Preview initially quotes resting ask at 0.19 (1.9 USDX -> 10 tSEQ).
+  dom.byId('fPay').value = '1.9';
+  dom.byId('fPay').dispatchEvent('input');
+  assert.equal(dom.byId('fReceive').value, '10');
+
+  // Wallet revokes market-resting-leaves before dispatch: must NOT silently reprice to 0.20!
+  h.setTryFeatures(async () => new Set(['order-no-rest']));
+  await ticket.submit();
+  assert.equal(h.placeOrderCalls.length, 0, 'must not silently submit at a worse covenant price');
+  assert.match(dom.byId('fStatus').textContent, /Order book eligibility changed/);
+  // Preview refreshes to the covenant ask (1.9 USDX at 0.20 -> 9.5 tSEQ).
+  assert.equal(dom.byId('fReceive').value, '9.5');
 });
