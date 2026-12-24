@@ -259,9 +259,14 @@ export async function supports(method) {
 // what to offer.
 // What the wallet offers beyond its methods (getCapabilities' `features`), such as the
 // order options: a control that needs one is drawn only when the wallet lists it.
-export async function features() {
+// Returns null when the capability read fails so callers can treat a failed read as no change.
+export async function tryFeatures() {
   try { const caps = await assertGenuine(); return new Set(Array.isArray(caps.features) ? caps.features : []); }
-  catch { return new Set(); }
+  catch { return null; }
+}
+
+export async function features() {
+  return (await tryFeatures()) || new Set();
 }
 
 export async function rails() {
