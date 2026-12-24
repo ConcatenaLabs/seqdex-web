@@ -326,6 +326,871 @@ function buildTerminalDom(root) {
   root.appendChild(phoneBar);
 }
 
+// Order ticket controller: owns submission lifecycle, status state, draft preservation across
+// background wallet/feature redraws, and pair-switch isolation. Zero innerHTML.
+export function createOrderTicket({
+  getView,
+  getCanon,
+  getInv,
+  getBookState,
+  getWalletState,
+  isAlive = () => true,
+  provider = P,
+  byId = $,
+  createEl = el,
+  getDoc = () => document,
+  onOpenConnect = openConnectModal,
+  onRefreshWallet = refresh,
+  onRefreshBook = () => {},
+  onSyncSheetInert = () => {},
+  fmtDisplayPrice = fmtPrice,
+  precFn = prec,
+  tkFn = tk,
+  priceUsdFn = priceUsd,
+  unitsFn = units,
+  fmtMagnitudeFn = fmtMagnitude,
+}) {
+  let side = 'buy', type = 'market', busy = false, features = new Set();
+  // Explicit 1% default slippage cap (never silently uncapped when cap selected).
+  let slippageCap = 1;
+  let highImpactConfirmed = false;
+  let confirmedImpactPct = null;
+  let latestImpactDelta = 0;
+  let fixed = 'pay';
+  let balances = {};
+  let needsHighImpactGuard = false;
+  let blockSubmitReason = null;
+  const accountKeyOf = () => {
+    const acc = provider.account();
+    if (!acc || !acc.address) return null;
+    const conn = typeof provider.activeConnector === 'function' && provider.activeConnector();
+    return (conn && conn.id ? conn.id + ':' : '') + String(acc.address);
+  };
+  let wasConnected = !!provider.account();
+  let lastAccountKey = accountKeyOf();
+  let pairEpoch = 0;
+  let submitSeq = 0;
+  let activeSubmitId = null;
+  let pendingBackgroundRender = false;
+  let preserveOnRender = false;
+  const status = statusLine(() => byId('fStatus'));
+
+  const fmtTrimmedPrice = (price, decimals) => price.toFixed(decimals).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+
+  const pairKeyOf = (v) => (v ? `${v.base}/${v.quote}` : null);
+  const payAsset = () => {
+    const view = getView();
+    return side === 'buy' ? view.quote : view.base;
+  };
+  const recvAsset = () => {
+    const view = getView();
+    return side === 'buy' ? view.base : view.quote;
+  };
+
+  function resetHighImpactGuard() {
+    highImpactConfirmed = false;
+    confirmedImpactPct = null;
+    const chk = byId('fGuardChk');
+    if (chk) chk.checked = false;
+  }
+
+  function updateSheetTitle() {
+    const st = byId('sheetTitle');
+    const view = getView();
+    const { book } = getBookState();
+    if (!st || !view) return;
+    const best = side === 'buy' ? (book && book.best.ask) : (book && book.best.bid);
+    const bestLbl = side === 'buy' ? 'Best Ask' : 'Best Bid';
+    st.textContent = (side === 'buy' ? 'Buy ' : 'Sell ') + tkFn(view.base) + (best != null ? ` · ${bestLbl} ${fmtDisplayPrice(best)}` : '');
+  }
+
+  function snapshotFormDraft() {
+    const box = byId('orderForm');
+    const doc = getDoc();
+    const active = doc ? doc.activeElement : null;
+    const focusInBox = !!(active && box && typeof box.contains === 'function' && box.contains(active) && active.id);
+    const details = box && typeof box.querySelector === 'function' ? box.querySelector('details.t-opts') : null;
+    return {
+      pay: byId('fPay') ? byId('fPay').value : '',
+      receive: byId('fReceive') ? byId('fReceive').value : '',
+      price: byId('fPrice') ? byId('fPrice').value : null,
+      fixed,
+      postOnly: !!(byId('optPostOnly') && byId('optPostOnly').checked),
+      noRest: !!(byId('optNoRest') && byId('optNoRest').checked),
+      minFill: byId('optMinFill') ? byId('optMinFill').value : '',
+      takeBack: byId('optTakeBack') ? byId('optTakeBack').value : '',
+      optsOpen: !!(details && details.open),
+      highImpactConfirmed,
+      confirmedImpactPct,
+      focusId: focusInBox ? active.id : null,
+      selStart: focusInBox && typeof active.selectionStart === 'number' ? active.selectionStart : null,
+      selEnd: focusInBox && typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    };
+  }
+
+  function redrawPreservingDraft() {
+    preserveOnRender = true;
+    try { renderForm(); }
+    finally { preserveOnRender = false; }
+  }
+
+  function syncBusyControls() {
+    const connected = !!provider.account();
+    for (const id of ['side-buy', 'side-sell', 'type-market', 'type-limit', 'type-auction', 'optPostOnly', 'optNoRest', 'optTakeBack', 'fGuardChk']) {
+      const b = byId(id);
+      if (b) b.disabled = busy;
+    }
+    for (const id of ['fPay', 'fReceive', 'fPrice', 'optMinFill']) {
+      const inp = byId(id);
+      if (inp) inp.readOnly = busy;
+    }
+    const box = byId('orderForm');
+    if (box && typeof box.querySelectorAll === 'function') {
+      for (const b of box.querySelectorAll('.t-pcts button')) b.disabled = !connected || busy;
+      for (const b of box.querySelectorAll('.t-slip-row button')) b.disabled = busy;
+    }
+    updateGoDisabled();
+  }
+
+  function renderForm() {
+    const view = getView();
+    const { book } = getBookState();
+    const box = byId('orderForm');
+    if (!box || !view) return;
+    let draft = preserveOnRender ? snapshotFormDraft() : null;
+    let lostOption = false;
+    if (draft) {
+      const hasDraftAmt = !!(draft.pay.trim() || draft.receive.trim());
+      const lostAuction = type === 'auction' && !features.has('order-auction');
+      const lostLimitOpt = type === 'limit' && (
+        (draft.postOnly && !features.has('order-post-only'))
+        || (draft.noRest && !features.has('order-no-rest'))
+        || (draft.minFill && !features.has('order-min-fill'))
+        || (draft.takeBack && !features.has('order-take-back-after'))
+      );
+      if ((lostAuction || lostLimitOpt) && (hasDraftAmt || status.now().kind !== 'succeeded')) {
+        lostOption = true;
+        draft = null;
+      }
+    }
+    box.textContent = '';
+    if (draft) {
+      highImpactConfirmed = draft.highImpactConfirmed;
+      confirmedImpactPct = draft.confirmedImpactPct;
+      fixed = draft.fixed;
+    } else {
+      resetHighImpactGuard();
+    }
+    updateSheetTitle();
+
+    const sides = createEl('div', 't-sides');
+    for (const s of ['buy', 'sell']) {
+      const b = createEl('button', s, (s === 'buy' ? 'Buy ' : 'Sell ') + tkFn(view.base)); b.type = 'button'; b.id = 'side-' + s;
+      b.setAttribute('aria-pressed', side === s ? 'true' : 'false');
+      b.disabled = busy;
+      b.onclick = () => {
+        if (busy || side === s) return;
+        side = s;
+        status.clearIfSettled();
+        renderForm();
+      };
+      sides.appendChild(b);
+    }
+    box.appendChild(sides);
+
+    const types = createEl('div', 't-tabs');
+    const kinds = [['market', 'Market'], ['limit', 'Limit']];
+    if (features.has('order-auction')) kinds.push(['auction', 'Auction']);
+    if (!kinds.some(([k]) => k === type)) type = 'market';
+    for (const [k, label] of kinds) {
+      const b = createEl('button', null, label); b.type = 'button'; b.id = 'type-' + k;
+      b.setAttribute('aria-pressed', type === k ? 'true' : 'false');
+      b.disabled = busy;
+      b.onclick = () => {
+        if (busy || type === k) return;
+        type = k;
+        status.clearIfSettled();
+        renderForm();
+      };
+      types.appendChild(b);
+    }
+    box.appendChild(types);
+
+    if (type === 'auction') box.appendChild(createEl('p', 't-small', 'Trades at the next auction\'s one price, at your limit or better.'));
+
+    const bal = createEl('div', 't-bal-dual'); bal.id = 'fBal'; box.appendChild(bal);
+
+    const field = (id, label, hint, unitText, onInput = tether) => {
+      const f = createEl('label', 't-fld'); f.htmlFor = id;
+      const k = createEl('span', 'k t-k', label); if (hint) k.appendChild(createEl('em', null, hint)); f.appendChild(k);
+      const v = createEl('span', 'v');
+      const i = createEl('input'); i.id = id; i.type = 'text'; i.inputMode = 'decimal'; i.autocomplete = 'off'; i.spellcheck = false;
+      i.placeholder = '0.00';
+      i.readOnly = busy;
+      i.addEventListener('input', onInput);
+      v.appendChild(i); v.appendChild(createEl('small', null, unitText)); f.appendChild(v);
+      box.appendChild(f);
+      return i;
+    };
+
+    if (type !== 'market') {
+      const p = field('fPrice', 'Limit Price', tkFn(view.quote) + ' per ' + tkFn(view.base), tkFn(view.quote), () => {
+        status.clearIfSettled();
+        tether();
+      });
+      if (draft && draft.price !== null) {
+        p.value = draft.price;
+      } else {
+        const best = side === 'buy' ? (book && book.best.bid) : (book && book.best.ask);
+        if (best != null) p.value = fmtTrimmedPrice(best, Math.min(precFn(view.quote), 8));
+      }
+    }
+
+    const payIn = field('fPay', 'You pay', '', tkFn(payAsset()), () => {
+      fixed = 'pay';
+      resetHighImpactGuard();
+      status.clearIfSettled();
+      tether();
+    });
+    if (draft) payIn.value = draft.pay;
+
+    const connected = !!provider.account();
+    const pcts = createEl('div', 't-pcts');
+    for (const f of [0.25, 0.5, 0.75, 1]) {
+      const b = createEl('button', null, f === 1 ? 'Max' : f * 100 + '%'); b.type = 'button';
+      b.disabled = !connected || busy;
+      b.onclick = () => {
+        if (busy) return;
+        const v = maxPay();
+        if (v > 0) {
+          byId('fPay').value = String(+(v * f).toFixed(precFn(payAsset())));
+          fixed = 'pay';
+          resetHighImpactGuard();
+          status.clearIfSettled();
+          tether();
+        }
+      };
+      pcts.appendChild(b);
+    }
+    box.appendChild(pcts);
+
+    const recvIn = field('fReceive', 'You receive', '', tkFn(recvAsset()), () => {
+      fixed = 'receive';
+      resetHighImpactGuard();
+      status.clearIfSettled();
+      tether();
+    });
+    if (draft) recvIn.value = draft.receive;
+
+    // Explicit max-slippage cap for Market orders (1% default; never silently uncapped)
+    if (type === 'market' && connected) {
+      const slipRow = createEl('div', 't-slip-row');
+      slipRow.appendChild(createEl('span', 't-k', 'Max Slippage'));
+      const slipBtns = createEl('div', 't-tabs sm');
+      for (const [val, lbl] of [[0.5, '0.5%'], [1, '1%'], [2, '2%'], [5, '5%'], [null, 'No cap']]) {
+        const b = createEl('button', null, lbl); b.type = 'button';
+        b.setAttribute('aria-pressed', String(slippageCap === val));
+        b.disabled = busy;
+        b.onclick = () => {
+          if (busy) return;
+          slippageCap = val;
+          pressOne(slipBtns, b);
+          status.clearIfSettled();
+          tether();
+        };
+        slipBtns.appendChild(b);
+      }
+      slipRow.appendChild(slipBtns);
+      box.appendChild(slipRow);
+    }
+
+    if (type === 'limit') {
+      const lockLine = createEl('div', 't-lock-note'); lockLine.id = 'fLockNote';
+      box.appendChild(lockLine);
+      renderOptions(box, draft);
+      updateLockNote();
+    }
+
+    const est = createEl('div', 't-est'); est.id = 'fEstimate'; box.appendChild(est);
+
+    const guard = createEl('label', 't-guard'); guard.id = 'fGuard'; guard.hidden = true;
+    const guardChk = createEl('input'); guardChk.type = 'checkbox'; guardChk.id = 'fGuardChk';
+    guardChk.checked = highImpactConfirmed;
+    guardChk.disabled = busy;
+    guardChk.onchange = () => {
+      if (busy) return;
+      highImpactConfirmed = guardChk.checked;
+      confirmedImpactPct = guardChk.checked ? latestImpactDelta : null;
+      updateGoDisabled();
+    };
+    guard.appendChild(guardChk);
+    guard.appendChild(createEl('span', null, 'I understand this market order has high price impact (>5%).'));
+    box.appendChild(guard);
+
+    const go = createEl('button', 't-go ' + (connected ? side : 'connect')); go.type = 'button'; go.id = 'fGo';
+    box.appendChild(go);
+    box.appendChild(createEl('p', 't-small', 'Your wallet shows exact amounts and fees before signing.'));
+    const st = createEl('div', 'status'); st.id = 'fStatus'; st.setAttribute('role', 'status'); st.setAttribute('aria-live', 'polite');
+    box.appendChild(st);
+    if (lostOption) status.say('status err', 'Your selected order option is no longer available for this wallet. Review and re-enter your order.');
+    else status.paint();
+    go.disabled = busy;
+    go.onclick = () => {
+      if (busy) return;
+      if (!provider.account()) { onOpenConnect(); return; }
+      submit();
+    };
+    paintBalance(); tether(); syncBusyControls();
+    if (draft && draft.focusId) {
+      const target = byId(draft.focusId);
+      if (target && typeof target.focus === 'function') {
+        try {
+          target.focus();
+          if (draft.selStart != null && draft.selEnd != null && typeof target.setSelectionRange === 'function') {
+            target.setSelectionRange(draft.selStart, draft.selEnd);
+          }
+        } catch {}
+      }
+    }
+  }
+  // The limit options the wallet offers (getCapabilities' features); none is drawn otherwise.
+  function renderOptions(box, draft = null) {
+    const view = getView();
+    const opts = [];
+    if (features.has('order-post-only')) opts.push(['optPostOnly', 'Post only', 'Rest on the book without taking any order.']);
+    if (features.has('order-no-rest')) opts.push(['optNoRest', 'Immediate or cancel', 'Fill what is available at your price now; do not rest the remainder.']);
+    if (!opts.length && !features.has('order-min-fill') && !features.has('order-take-back-after')) return;
+    const d = createEl('details', 't-opts');
+    if (draft && draft.optsOpen) d.open = true;
+    d.appendChild(createEl('summary', null, 'Order options'));
+    for (const [id, label, hint] of opts) {
+      const l = createEl('label', 't-opt'); const c = createEl('input'); c.type = 'checkbox'; c.id = id;
+      if (draft) c.checked = id === 'optPostOnly' ? draft.postOnly : draft.noRest;
+      c.disabled = busy;
+      c.onchange = () => {
+        if (busy) return;
+        if (c.checked) for (const o of ['optPostOnly', 'optNoRest']) if (o !== id && byId(o)) byId(o).checked = false;
+        status.clearIfSettled();
+        updateLockNote();
+        tether();
+      };
+      const t = createEl('span', null, label); t.appendChild(createEl('small', null, hint));
+      l.appendChild(c); l.appendChild(t); d.appendChild(l);
+    }
+    if (features.has('order-min-fill')) {
+      const l = createEl('label', 't-opt'); l.appendChild(createEl('span', null, 'Smallest fill'));
+      const i = createEl('input'); i.type = 'text'; i.id = 'optMinFill'; i.inputMode = 'decimal'; i.placeholder = '0'; i.style.width = '90px';
+      if (draft) i.value = draft.minFill;
+      i.readOnly = busy;
+      i.addEventListener('input', () => status.clearIfSettled());
+      l.appendChild(i); l.appendChild(createEl('span', 'faint', tkFn(view.base))); d.appendChild(l);
+    }
+    if (features.has('order-take-back-after')) {
+      const l = createEl('label', 't-opt'); const t = createEl('span', null, 'Cancellable after');
+      const s = createEl('select'); s.id = 'optTakeBack';
+      for (const [v, w] of [['', 'Wallet default (~24h)'], ['3600', '1 hour'], ['86400', '1 day'], ['604800', '1 week']]) {
+        const o = createEl('option', null, w); o.value = v; s.appendChild(o);
+      }
+      if (draft && draft.takeBack) s.value = draft.takeBack;
+      s.disabled = busy;
+      s.onchange = () => { if (busy) return; status.clearIfSettled(); updateLockNote(); };
+      t.appendChild(s); t.appendChild(createEl('small', null, 'Until then the resting order can be filled at your price.'));
+      l.appendChild(t); d.appendChild(l);
+    }
+    box.appendChild(d);
+  }
+
+  function updateLockNote() {
+    const ln = byId('fLockNote');
+    if (!ln) return;
+    const noRest = byId('optNoRest') && byId('optNoRest').checked;
+    if (noRest) {
+      ln.textContent = 'Unfilled remainder returns immediately (nothing rests on the book).';
+      return;
+    }
+    const selVal = byId('optTakeBack') && byId('optTakeBack').value ? Number(byId('optTakeBack').value) : 86400;
+    ln.textContent = 'Resting limit locked until ~' + formatExpiry(selVal) + ', cancellable after.';
+  }
+
+  function maxPay() {
+    const ws = getWalletState();
+    const pool = (ws && ws.spendable) || balances;
+    return Number(pool[payAsset()] || 0) / Math.pow(10, precFn(payAsset()));
+  }
+
+  function amounts() {
+    const view = getView();
+    const { book, bookLoaded, bookError } = getBookState();
+    const typedAsset = fixed === 'pay' ? payAsset() : recvAsset();
+    const typed = amountAtoms(byId(fixed === 'pay' ? 'fPay' : 'fReceive').value, precFn(typedAsset));
+    const isBase = typedAsset === view.base;
+    if (type !== 'market') {
+      const pA = priceAtoms(byId('fPrice').value.trim(), precFn(view.quote));
+      const one = 10n ** BigInt(precFn(view.base));
+      return isBase ? { base: typed, quote: (typed * pA) / one, short: null } : { base: (typed * one) / pA, quote: typed, short: null };
+    }
+    if (!book || bookError || !bookLoaded) return isBase ? { base: typed, quote: null, short: null } : { base: null, quote: typed, short: null };
+    if (isBase) { const r = estimate(book, side, typed); return { base: typed, quote: r.quote, short: r.short ? r : null }; }
+    const r = estimateQuote(book, side, typed);
+    return { base: r.base, quote: typed, short: r.short ? r : null };
+  }
+
+  function tether() {
+    if (!byId('fPay')) return;
+    const view = getView();
+    let a = null;
+    try { a = amounts(); } catch { /* incomplete number */ }
+    if (!busy && view) {
+      const otherId = fixed === 'pay' ? 'fReceive' : 'fPay';
+      const otherAsset = fixed === 'pay' ? recvAsset() : payAsset();
+      const v = a ? (otherAsset === view.base ? a.base : a.quote) : null;
+      const o = byId(otherId);
+      const doc = getDoc();
+      if (o && (!doc || doc.activeElement !== o)) o.value = v != null && v > 0n ? unitsFn(v, otherAsset).replace(/,/g, '') : '';
+    }
+    paintEstimate(a);
+  }
+
+  function paintBalance() {
+    const view = getView();
+    const b = byId('fBal');
+    const phBal = byId('phBal');
+    if (phBal && view) {
+      if (provider.account()) {
+        phBal.hidden = false;
+        phBal.textContent = `Avail: ${fmtMagnitudeFn(balances[view.base] || '0', precFn(view.base))} ${tkFn(view.base)} · ${fmtMagnitudeFn(balances[view.quote] || '0', precFn(view.quote))} ${tkFn(view.quote)}`;
+      } else {
+        phBal.hidden = true;
+      }
+    }
+    if (!b || !view) return;
+    b.textContent = '';
+    if (!provider.account()) {
+      b.hidden = true;
+      return;
+    }
+    b.hidden = false;
+    const mk = (h) => {
+      const item = createEl('span', 't-bal-item');
+      item.appendChild(createEl('span', 'faint', 'Avail ' + tkFn(h)));
+      item.appendChild(createEl('span', 'num', fmtMagnitudeFn(balances[h] || '0', precFn(h))));
+      return item;
+    };
+    b.appendChild(mk(view.base));
+    b.appendChild(mk(view.quote));
+  }
+
+  function updateGoDisabled() {
+    const go = byId('fGo');
+    if (!go) return;
+    if (busy) { go.disabled = true; return; }
+    if (!provider.account()) { go.disabled = false; return; }
+    go.disabled = !!blockSubmitReason || (needsHighImpactGuard && !highImpactConfirmed);
+  }
+
+  function paintEstimate(a) {
+    const view = getView();
+    const canon = getCanon();
+    const inv = getInv();
+    const { book, bookLoaded, bookError } = getBookState();
+    const box = byId('fEstimate'), go = byId('fGo'), guard = byId('fGuard');
+    if (!box || !view || !go) return;
+    box.textContent = '';
+    needsHighImpactGuard = false;
+    blockSubmitReason = null;
+    if (guard) guard.hidden = true;
+
+    const connected = !!provider.account();
+    const amt = (atoms, h) => fmtMagnitudeFn(atoms, precFn(h)) + ' ' + tkFn(h);
+    if (!connected) {
+      go.textContent = 'Connect Wallet to Trade';
+      go.className = 't-go connect';
+    } else {
+      go.className = 't-go ' + side;
+      go.textContent = (a && a.base > 0n)
+        ? (side === 'buy' ? 'Buy ' : 'Sell ') + amt(a.base, view.base)
+        : (side === 'buy' ? 'Buy ' : 'Sell ') + tkFn(view.base);
+    }
+
+    const line = (k, v, cls = '') => {
+      const d = createEl('div', cls);
+      d.appendChild(createEl('span', null, k));
+      d.appendChild(createEl('span', null, v));
+      box.appendChild(d);
+    };
+
+    if (type === 'market') {
+      if (bookError) {
+        blockSubmitReason = 'Order book unavailable — retry before submitting';
+        box.appendChild(createEl('div', 't-est-high', blockSubmitReason));
+        if (!busy) resetHighImpactGuard();
+        updateGoDisabled();
+        return;
+      }
+      if (!bookLoaded || !book) {
+        blockSubmitReason = 'Loading order book…';
+        line('Order book', 'Loading…');
+        if (!busy) resetHighImpactGuard();
+        updateGoDisabled();
+        return;
+      }
+      if (!(side === 'buy' ? book.asks : book.bids).length) {
+        blockSubmitReason = 'No liquidity on the other side right now';
+        line('Order book', 'No ' + (side === 'buy' ? 'sellers' : 'buyers') + ' right now');
+        if (!busy) resetHighImpactGuard();
+        updateGoDisabled();
+        return;
+      }
+      if (a && a.short) {
+        box.appendChild(createEl('div', 't-est-warn', 'Partial depth: book can fill up to ' + amt(a.short.base, view.base) + ' now.'));
+      }
+      if (!a || !(a.base > 0n)) {
+        if (!busy) resetHighImpactGuard();
+        updateGoDisabled();
+        return;
+      }
+      const bUsd = priceUsdFn(view.base), qUsd = priceUsdFn(view.quote);
+      const refInQuote = (bUsd > 0 && qUsd > 0) ? (bUsd / qUsd) : null;
+      const imp = estimateMarketImpact(book, side, a.base, precFn(view.base), precFn(view.quote), refInQuote);
+      latestImpactDelta = imp.worstDelta || 0;
+
+      if (imp.avgPrice != null) line('Est. Avg Price', fmtDisplayPrice(imp.avgPrice) + ' ' + tkFn(view.quote));
+      if (imp.impactPct != null) {
+        const cls = imp.impactPct >= 5 ? 'est-high' : imp.impactPct >= 1 ? 'est-warn' : '';
+        line('Price Impact', imp.impactPct.toFixed(2) + '%', cls);
+      }
+      if (imp.worstPrice != null) line('Worst Price', fmtDisplayPrice(imp.worstPrice) + ' ' + tkFn(view.quote));
+      if (imp.refDeviationPct != null && imp.refDeviationPct >= 1) {
+        const cls = imp.refDeviationPct >= 5 ? 't-est-high' : 't-est-warn';
+        box.appendChild(createEl('div', cls, `Execution price is ${imp.refDeviationPct.toFixed(1)}% worse than reference market price.`));
+      }
+      if (imp.severity === 'high' && connected) {
+        // If impact worsened by >1% since user checked the box, force fresh confirmation.
+        if (!busy && highImpactConfirmed && confirmedImpactPct != null && latestImpactDelta > confirmedImpactPct + 1.0) {
+          resetHighImpactGuard();
+        }
+        needsHighImpactGuard = true;
+        if (guard) guard.hidden = false;
+      } else if (!busy) {
+        resetHighImpactGuard();
+      }
+      updateGoDisabled();
+      return;
+    }
+
+    // ---- Limit / Auction order: computed from ACTUAL rounded canonical signed price ----
+    if (!busy) resetHighImpactGuard();
+    if (!book || !a || !(a.base > 0n)) { updateGoDisabled(); return; }
+    let viewPriceAtoms;
+    try { viewPriceAtoms = priceAtoms(byId('fPrice').value.trim(), precFn(view.quote)); } catch { updateGoDisabled(); return; }
+    let lim;
+    try {
+      lim = estimateLimitOrder(book, side, a.base, viewPriceAtoms, precFn(view.base), precFn(view.quote), {
+        inv,
+        canonQuotePrec: precFn(canon.quote),
+        quoteAtoms: a.quote,
+      });
+    } catch (e) {
+      blockSubmitReason = (e && e.message) || 'Invalid limit price';
+      box.appendChild(createEl('div', 't-est-high', blockSubmitReason));
+      updateGoDisabled();
+      return;
+    }
+    if (lim.fillsNowBase > 0n) line('Fills now', amt(lim.fillsNowBase, view.base));
+    if (lim.restsBase > 0n && !(byId('optNoRest') && byId('optNoRest').checked)) line('Rests on the book', amt(lim.restsBase, view.base));
+    line(side === 'buy' ? 'You pay at most' : 'You receive at least', amt(lim.totalQuote, view.quote));
+    updateGoDisabled();
+  }
+
+  function resetForAccountSwitch(nextKey, message = '') {
+    pairEpoch++;
+    busy = false;
+    activeSubmitId = null;
+    lastAccountKey = nextKey;
+    wasConnected = !!nextKey;
+    slippageCap = 1;
+    pendingBackgroundRender = false;
+    resetHighImpactGuard();
+    if (message) status.say('status err', message);
+    else status.clear();
+    renderForm();
+  }
+
+  async function submit() {
+    if (busy) return;
+    if (!provider.hasWallet()) { onOpenConnect(); return; }
+    const view = getView();
+    const canon = getCanon();
+    const inv = getInv();
+    if (!view || !canon) return;
+
+    let myAccountKey = accountKeyOf();
+    if (myAccountKey && lastAccountKey && myAccountKey !== lastAccountKey) {
+      // Provider switched accounts before the store emitted: never submit the previous account's draft.
+      resetForAccountSwitch(myAccountKey, 'Wallet account changed. Review and enter your order again.');
+      return;
+    }
+    if (myAccountKey) lastAccountKey = myAccountKey;
+
+    const myEpoch = pairEpoch;
+    const mySubmitId = ++submitSeq;
+    const orderCtx = { pairKey: pairKeyOf(view), side, type, submitId: mySubmitId };
+    busy = true;
+    activeSubmitId = mySubmitId;
+    status.clear();
+    status.setOrder(orderCtx);
+    syncBusyControls();
+
+    const stillOwnedBeforeDispatch = () => {
+      if (!isAlive() || myEpoch !== pairEpoch) return false;
+      const curKey = accountKeyOf();
+      if (myAccountKey && curKey !== myAccountKey) return false;
+      return true;
+    };
+    const stillOwnedAfterDispatch = () => {
+      if (!isAlive() || myEpoch !== pairEpoch) return false;
+      const curKey = accountKeyOf();
+      // Ignore late result if the user switched to a different connected account.
+      if (myAccountKey && curKey && curKey !== myAccountKey) return false;
+      return true;
+    };
+
+    try {
+      // Fail fast synchronously on malformed inputs before touching wallet RPCs.
+      amounts();
+      const viewPriceAtoms = type !== 'market' ? priceAtoms(byId('fPrice').value.trim(), precFn(view.quote)) : null;
+      const limitOpts = type === 'limit' ? {
+        postOnly: !!(byId('optPostOnly') && byId('optPostOnly').checked),
+        noRest: !!(byId('optNoRest') && byId('optNoRest').checked),
+        minFillRaw: byId('optMinFill') ? byId('optMinFill').value : '',
+        takeBackRaw: byId('optTakeBack') ? byId('optTakeBack').value : '',
+      } : null;
+
+      if (!provider.account()) {
+        await provider.connect();
+        if (!isAlive() || myEpoch !== pairEpoch) return;
+        myAccountKey = accountKeyOf();
+        if (myAccountKey && lastAccountKey && myAccountKey !== lastAccountKey) {
+          resetForAccountSwitch(myAccountKey, 'Wallet account changed. Review and enter your order again.');
+          return;
+        }
+        if (myAccountKey) lastAccountKey = myAccountKey;
+      }
+
+      // Refresh live wallet features right before building capped market orders so a
+      // submit immediately after connect never misses `order-no-rest`.
+      let liveFeatures = features;
+      if (type === 'market' && slippageCap != null && provider.account()) {
+        const read = typeof provider.tryFeatures === 'function'
+          ? await provider.tryFeatures()
+          : await provider.features();
+        if (!stillOwnedBeforeDispatch()) {
+          if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
+          return;
+        }
+        if (read !== null) liveFeatures = read;
+      }
+      if (!(await provider.supports('placeOrder'))) {
+        if (!stillOwnedBeforeDispatch()) {
+          if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
+          return;
+        }
+        throw new Error('this version of the wallet cannot trade here; update it from the downloads page');
+      }
+      if (!stillOwnedBeforeDispatch()) {
+        if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
+        return;
+      }
+
+      // Re-read the latest live book and recompute amounts immediately before dispatch
+      // so a book error or price-impact shift during capability checks is never ignored.
+      const { book, bookLoaded, bookError } = getBookState();
+      const a = amounts();
+      const bUsd = priceUsdFn(view.base), qUsd = priceUsdFn(view.quote);
+      const refInQuote = (bUsd > 0 && qUsd > 0) ? (bUsd / qUsd) : null;
+      const params = buildCanonicalOrder({
+        type, side, inv, canon,
+        baseAtoms: a.base,
+        quoteAtoms: a.quote,
+        viewPriceAtoms,
+        viewBasePrec: precFn(view.base),
+        viewQuotePrec: precFn(view.quote),
+        canonBasePrec: precFn(canon.base),
+        canonQuotePrec: precFn(canon.quote),
+        book, bookLoaded, bookError,
+        slippageCap,
+        supportsNoRest: liveFeatures.has('order-no-rest'),
+        highImpactConfirmed,
+        confirmedImpactPct,
+        refPriceInQuote: refInQuote,
+      });
+      if (limitOpts) {
+        if (limitOpts.postOnly) params.post_only = true;
+        if (limitOpts.noRest) params.rest = false;
+        if (limitOpts.minFillRaw) params.min_fill = minFillAtoms(amountAtoms(limitOpts.minFillRaw, precFn(view.base)), inv, BigInt(params.price), precFn(canon.base)).toString();
+        if (limitOpts.takeBackRaw) params.take_back_after = Number(limitOpts.takeBackRaw);
+      }
+
+      status.say('status', 'Waiting for your approval in the wallet…');
+      const r = await provider.request('placeOrder', params);
+      if (isAlive()) onRefreshWallet();
+      if (!stillOwnedAfterDispatch()) return;
+
+      const accepted = !!(r && (r.filled || r.order || r.under_way));
+      if (accepted) {
+        status.say('status ok', placedText(r));
+        if (byId('fPay')) byId('fPay').value = '';
+        if (byId('fReceive')) byId('fReceive').value = '';
+        resetHighImpactGuard();
+        closeSheet();
+        onRefreshBook();
+      } else {
+        const hasDetail = !!(r && ((r.failed && r.failed.length) || r.order_error));
+        status.say('status err', hasDetail ? placedText(r) : 'Nothing was filled or placed on the book.');
+        onRefreshBook();
+      }
+    } catch (e) {
+      if (!stillOwnedAfterDispatch()) return;
+      const raw = (e && e.message) || (typeof e === 'string' ? e.trim() : '') || (e != null ? String(e) : '');
+      const m = raw || 'The order could not be placed.';
+      status.say('status err', /reject|declin|denied/i.test(m) ? 'You declined in the wallet. Nothing was traded.' : m);
+    } finally {
+      if (activeSubmitId === mySubmitId) {
+        busy = false;
+        activeSubmitId = null;
+        if (isAlive() && myEpoch === pairEpoch) {
+          if (pendingBackgroundRender) {
+            pendingBackgroundRender = false;
+            redrawPreservingDraft();
+          } else {
+            syncBusyControls();
+            tether();
+          }
+        }
+      }
+    }
+  }
+
+  // ---- the phone: the ticket opens as a sheet from Buy or Sell ----
+  function openSheet(s) {
+    if (!busy && side !== s) {
+      side = s;
+      status.clearIfSettled();
+      renderForm();
+    } else if (!byId('fGo')) {
+      renderForm();
+    }
+    const tc = byId('ticketCard'), sh = byId('shade');
+    if (tc) tc.classList.add('open');
+    if (sh) sh.classList.add('open');
+    onSyncSheetInert();
+  }
+  function closeSheet() {
+    const tc = byId('ticketCard'), sh = byId('shade');
+    if (tc) tc.classList.remove('open');
+    if (sh) sh.classList.remove('open');
+    onSyncSheetInert();
+  }
+
+  function resetForPair() {
+    pairEpoch++;
+    busy = false;
+    activeSubmitId = null;
+    pendingBackgroundRender = false;
+    slippageCap = 1;
+    resetHighImpactGuard();
+    status.clear();
+    const ws = getWalletState() || {};
+    balances = ws.held || {};
+    wasConnected = !!provider.account();
+    const curKey = accountKeyOf();
+    if (curKey) lastAccountKey = curKey;
+    features = new Set(ws.features || []);
+    renderForm();
+  }
+
+  function detachPair() {
+    pairEpoch++;
+    busy = false;
+    activeSubmitId = null;
+    pendingBackgroundRender = false;
+    status.clear();
+  }
+
+  function onBookUpdate() {
+    updateSheetTitle();
+    tether();
+  }
+
+  function onBookRowClick(price) {
+    if (busy) return;
+    const view = getView();
+    if (!view) return;
+    const pStr = fmtTrimmedPrice(price, Math.min(precFn(view.quote), 10));
+    status.clearIfSettled();
+    if (type !== 'limit') {
+      type = 'limit';
+      renderForm();
+    }
+    const fp = byId('fPrice');
+    if (fp) {
+      fp.value = pStr;
+      tether();
+    }
+  }
+
+  function syncWalletState() {
+    const view = getView();
+    const ws = getWalletState() || {};
+    balances = ws.held || {};
+    const nowConnected = !!provider.account();
+    const nowAccountKey = accountKeyOf();
+    const accountReplaced = !!(nowAccountKey && lastAccountKey && nowAccountKey !== lastAccountKey);
+    if (nowAccountKey) lastAccountKey = nowAccountKey;
+    const connChanged = nowConnected !== wasConnected;
+    wasConnected = nowConnected;
+
+    const f = new Set(ws.features || []);
+    const featChanged = [...f].sort().join() !== [...features].sort().join();
+    features = f;
+
+    if (accountReplaced && view) {
+      // Switching to a different connected account invalidates prior account's drafts, guard, slippage, and status.
+      resetForAccountSwitch(nowAccountKey);
+      return;
+    }
+
+    if ((connChanged || featChanged) && view) {
+      if (busy) {
+        pendingBackgroundRender = true;
+        paintBalance();
+        syncBusyControls();
+      } else {
+        redrawPreservingDraft();
+      }
+      return;
+    }
+    paintBalance();
+  }
+
+  return {
+    get side() { return side; },
+    get type() { return type; },
+    get busy() { return busy; },
+    status,
+    resetForPair,
+    detachPair,
+    onBookUpdate,
+    onBookRowClick,
+    syncWalletState,
+    openSheet,
+    closeSheet,
+    renderForm,
+    tether,
+    submit,
+  };
+}
+
 export function mountPair(root, life) {
   const initial = resolveInitialPair(location.search);
   if (initial.kind === 'not-found') {
@@ -345,17 +1210,10 @@ export function mountPair(root, life) {
   let inv = false;
   let canonBook = null, book = null, ticker = null;
   let bookLoaded = false, bookError = null, bookReqId = 0;
-  let side = 'buy', type = 'market', busy = false, features = new Set();
-  // Explicit 1% default slippage cap (never silently uncapped when cap selected!).
-  let slippageCap = 1;
-  let highImpactConfirmed = false;
-  let confirmedImpactPct = null;
-  let latestImpactDelta = 0;
   let useSats = !!store.get(SATS_KEY, false);
-  const status = statusLine(() => $('fStatus'));
   let intervalKey = store.get(INT_KEY, '1H'), chartType = store.get(TYPE_KEY, 'candles');
   const shown = new Set(store.get(IND_KEY, INDICATORS.filter((i) => i.on).map((i) => i.key)));
-  let groupStep = null, balances = {}, ordTab = 'open', lastCandle = null, lastTradeDir = 0;
+  let groupStep = null, ordTab = 'open', lastCandle = null, lastTradeDir = 0;
   let dev = false, route = 'one', offersAll = [], lastTrades = [];
 
   const fmtDisplayPrice = (p) => {
@@ -365,13 +1223,6 @@ export function mountPair(root, life) {
     }
     return fmtPrice(p);
   };
-
-  function resetHighImpactGuard() {
-    highImpactConfirmed = false;
-    confirmedImpactPct = null;
-    const chk = $('fGuardChk');
-    if (chk) chk.checked = false;
-  }
 
   // ---- Pair-switcher popover + `/` keyboard shortcut ----
   const pop = $('pairPopover');
@@ -555,8 +1406,8 @@ export function mountPair(root, life) {
     canon = orient(p.base, p.quote, tk, isAssetVerified);
     inv = canon.base !== view.base;
     canonBook = book = ticker = null; groupStep = null; lastCandle = null; lastTradeDir = 0;
+    route = 'one'; offersAll = []; lastTrades = [];
     bookLoaded = false; bookError = null;
-    resetHighImpactGuard();
     const u = new URL(location.href); u.searchParams.set('pair', pairParam(view.base, view.quote));
     if (push) history.pushState(null, '', u); else history.replaceState(null, '', u);
     document.title = tk(view.base) + '/' + tk(view.quote) + ' · SeqDEX';
@@ -578,9 +1429,8 @@ export function mountPair(root, life) {
     renderFavState();
     renderHeaderBadges();
     tickers.redraw();
-    if (!busy) status.say('status', '');
-    renderForm();
-    refreshBook(); refreshData(); refreshOrders(); readBalances();
+    ticket.resetForPair();
+    refreshBook(); refreshData(); refreshOrders();
     window.scrollTo(0, 0);
   }
   $('flip').onclick = () => setPair({ base: view.quote, quote: view.base }, { push: true });
@@ -588,7 +1438,12 @@ export function mountPair(root, life) {
   const tickers = mountTickers($('tickers'), {
     compact: true,
     current: () => view,
-    onPick: (r) => { setPopOpen(false); setPair({ base: r.base, quote: r.quote }, { push: true }); },
+    onPick: (r) => {
+      setPopOpen(false);
+      if (!view || view.base !== r.base || view.quote !== r.quote) {
+        setPair({ base: r.base, quote: r.quote }, { push: true });
+      }
+    },
     onData: (list) => { if (!view && list.length) setPair(defaultPair(list)); },
   });
   life.add(tickers.stop);
@@ -731,15 +1586,14 @@ export function mountPair(root, life) {
       canonBook = mergeBook(route === 'one' ? offers : offers.filter((o) => routeOf(o) === route), opts);
       book = inv ? invertBook(canonBook) : canonBook;
       paintBook();
-      updateSheetTitle();
       if (viewMode === 'depth') drawDepth();
-      tether();
+      ticket.onBookUpdate();
     } catch (e) {
       if (reqId !== bookReqId || view !== v || !life.alive) return;
       bookError = (e && e.message) || 'relay unreachable';
       bookLoaded = false;
       paintBookError();
-      tether();
+      ticket.onBookUpdate();
     }
   }
 
@@ -791,17 +1645,7 @@ export function mountPair(root, life) {
       r.appendChild(el('span', null, u != null ? '$' + fmtUsd(u, u < 10 ? 2 : 0) : fmtMagnitude(l.total, prec(view.quote))));
       const bar = el('i', 'bar'); bar.style.width = (Number(depth) / max * 100).toFixed(1) + '%'; r.appendChild(bar);
       r.title = l.orders + (l.orders === 1 ? ' order' : ' orders') + ' · Click to set Limit price';
-      r.onclick = () => {
-        const pStr = l.price.toFixed(Math.min(prec(view.quote), 10)).replace(/0+$/, '').replace(/\.$/, '');
-        if (type !== 'limit') {
-          type = 'limit';
-          renderForm();
-        }
-        if ($('fPrice')) {
-          $('fPrice').value = pStr;
-          tether();
-        }
-      };
+      r.onclick = () => ticket.onBookRowClick(l.price);
       return r;
     };
 
@@ -876,444 +1720,23 @@ export function mountPair(root, life) {
   }
 
   // ---- Order ticket ----
-  let fixed = 'pay';
-  const payAsset = () => (side === 'buy' ? view.quote : view.base);
-  const recvAsset = () => (side === 'buy' ? view.base : view.quote);
+  const ticket = createOrderTicket({
+    getView: () => view,
+    getCanon: () => canon,
+    getInv: () => inv,
+    getBookState: () => ({ book, bookLoaded, bookError }),
+    getWalletState: () => state,
+    isAlive: () => life.alive,
+    onRefreshBook: refreshBook,
+    onSyncSheetInert: syncSheetInert,
+    fmtDisplayPrice,
+  });
 
-  function updateSheetTitle() {
-    const st = $('sheetTitle');
-    if (!st || !view) return;
-    const best = side === 'buy' ? (book && book.best.ask) : (book && book.best.bid);
-    const bestLbl = side === 'buy' ? 'Best Ask' : 'Best Bid';
-    st.textContent = (side === 'buy' ? 'Buy ' : 'Sell ') + tk(view.base) + (best != null ? ` · ${bestLbl} ${fmtDisplayPrice(best)}` : '');
-  }
+  $('phBuy').onclick = () => ticket.openSheet('buy');
+  $('phSell').onclick = () => ticket.openSheet('sell');
+  $('shade').onclick = () => ticket.closeSheet();
+  $('sheetClose').onclick = () => ticket.closeSheet();
 
-  function renderForm() {
-    const box = $('orderForm'); box.textContent = '';
-    resetHighImpactGuard();
-    updateSheetTitle();
-
-    const sides = el('div', 't-sides');
-    for (const s of ['buy', 'sell']) {
-      const b = el('button', s, (s === 'buy' ? 'Buy ' : 'Sell ') + tk(view.base)); b.type = 'button'; b.id = 'side-' + s;
-      b.setAttribute('aria-pressed', side === s ? 'true' : 'false');
-      b.onclick = () => { side = s; renderForm(); };
-      sides.appendChild(b);
-    }
-    box.appendChild(sides);
-
-    const types = el('div', 't-tabs');
-    const kinds = [['market', 'Market'], ['limit', 'Limit']];
-    if (features.has('order-auction')) kinds.push(['auction', 'Auction']);
-    if (!kinds.some(([k]) => k === type)) type = 'market';
-    for (const [k, label] of kinds) {
-      const b = el('button', null, label); b.type = 'button'; b.id = 'type-' + k;
-      b.setAttribute('aria-pressed', type === k ? 'true' : 'false');
-      b.onclick = () => { type = k; renderForm(); };
-      types.appendChild(b);
-    }
-    box.appendChild(types);
-
-    if (type === 'auction') box.appendChild(el('p', 't-small', 'Trades at the next auction\'s one price, at your limit or better.'));
-
-    const bal = el('div', 't-bal-dual'); bal.id = 'fBal'; box.appendChild(bal);
-
-    const field = (id, label, hint, unitText, onInput = tether) => {
-      const f = el('label', 't-fld'); f.htmlFor = id;
-      const k = el('span', 'k t-k', label); if (hint) k.appendChild(el('em', null, hint)); f.appendChild(k);
-      const v = el('span', 'v');
-      const i = el('input'); i.id = id; i.type = 'text'; i.inputMode = 'decimal'; i.autocomplete = 'off'; i.spellcheck = false;
-      i.placeholder = '0.00';
-      i.addEventListener('input', onInput);
-      v.appendChild(i); v.appendChild(el('small', null, unitText)); f.appendChild(v);
-      box.appendChild(f);
-      return i;
-    };
-
-    if (type !== 'market') {
-      const p = field('fPrice', 'Limit Price', tk(view.quote) + ' per ' + tk(view.base), tk(view.quote));
-      const best = side === 'buy' ? (book && book.best.bid) : (book && book.best.ask);
-      if (best != null) p.value = best.toFixed(Math.min(prec(view.quote), 8)).replace(/0+$/, '').replace(/\.$/, '');
-    }
-
-    field('fPay', 'You pay', '', tk(payAsset()), () => { fixed = 'pay'; resetHighImpactGuard(); tether(); });
-
-    const connected = !!P.account();
-    const pcts = el('div', 't-pcts');
-    for (const f of [0.25, 0.5, 0.75, 1]) {
-      const b = el('button', null, f === 1 ? 'Max' : f * 100 + '%'); b.type = 'button';
-      b.disabled = !connected;
-      b.onclick = () => {
-        const v = maxPay();
-        if (v > 0) {
-          $('fPay').value = String(+(v * f).toFixed(prec(payAsset())));
-          fixed = 'pay';
-          resetHighImpactGuard();
-          tether();
-        }
-      };
-      pcts.appendChild(b);
-    }
-    box.appendChild(pcts);
-
-    field('fReceive', 'You receive', '', tk(recvAsset()), () => { fixed = 'receive'; resetHighImpactGuard(); tether(); });
-
-    // Explicit max-slippage cap for Market orders (1% default; never silently uncapped)
-    if (type === 'market' && connected) {
-      const slipRow = el('div', 't-slip-row');
-      slipRow.appendChild(el('span', 't-k', 'Max Slippage'));
-      const slipBtns = el('div', 't-tabs sm');
-      for (const [val, lbl] of [[0.5, '0.5%'], [1, '1%'], [2, '2%'], [5, '5%'], [null, 'No cap']]) {
-        const b = el('button', null, lbl); b.type = 'button';
-        b.setAttribute('aria-pressed', String(slippageCap === val));
-        b.onclick = () => { slippageCap = val; pressOne(slipBtns, b); tether(); };
-        slipBtns.appendChild(b);
-      }
-      slipRow.appendChild(slipBtns);
-      box.appendChild(slipRow);
-    }
-
-    if (type === 'limit') {
-      const lockLine = el('div', 't-lock-note'); lockLine.id = 'fLockNote';
-      box.appendChild(lockLine);
-      renderOptions(box);
-      updateLockNote();
-    }
-
-    const est = el('div', 't-est'); est.id = 'fEstimate'; box.appendChild(est);
-
-    const guard = el('label', 't-guard'); guard.id = 'fGuard'; guard.hidden = true;
-    const guardChk = el('input'); guardChk.type = 'checkbox'; guardChk.id = 'fGuardChk';
-    guardChk.onchange = () => {
-      highImpactConfirmed = guardChk.checked;
-      confirmedImpactPct = guardChk.checked ? latestImpactDelta : null;
-      updateGoDisabled();
-    };
-    guard.appendChild(guardChk);
-    guard.appendChild(el('span', null, 'I understand this market order has high price impact (>5%).'));
-    box.appendChild(guard);
-
-    const go = el('button', 't-go ' + (connected ? side : 'connect')); go.type = 'button'; go.id = 'fGo';
-    box.appendChild(go);
-    box.appendChild(el('p', 't-small', 'Your wallet shows exact amounts and fees before signing.'));
-    const st = el('div', 'status'); st.id = 'fStatus'; st.setAttribute('role', 'status'); st.setAttribute('aria-live', 'polite');
-    box.appendChild(st);
-    status.paint();
-    go.disabled = busy;
-    go.onclick = () => {
-      if (!P.account()) { openConnectModal(); return; }
-      submit();
-    };
-    paintBalance(); tether();
-  }
-  // The limit options the wallet offers (getCapabilities' features); none is drawn otherwise.
-  function renderOptions(box) {
-    const opts = [];
-    if (features.has('order-post-only')) opts.push(['optPostOnly', 'Post only', 'Rest on the book without taking any order.']);
-    if (features.has('order-no-rest')) opts.push(['optNoRest', 'Immediate or cancel', 'Fill what is available at your price now; do not rest the remainder.']);
-    if (!opts.length && !features.has('order-min-fill') && !features.has('order-take-back-after')) return;
-    const d = el('details', 't-opts');
-    d.appendChild(el('summary', null, 'Order options'));
-    for (const [id, label, hint] of opts) {
-      const l = el('label', 't-opt'); const c = el('input'); c.type = 'checkbox'; c.id = id;
-      c.onchange = () => {
-        if (c.checked) for (const o of ['optPostOnly', 'optNoRest']) if (o !== id && $(o)) $(o).checked = false;
-        updateLockNote();
-        tether();
-      };
-      const t = el('span', null, label); t.appendChild(el('small', null, hint));
-      l.appendChild(c); l.appendChild(t); d.appendChild(l);
-    }
-    if (features.has('order-min-fill')) {
-      const l = el('label', 't-opt'); l.appendChild(el('span', null, 'Smallest fill'));
-      const i = el('input'); i.type = 'text'; i.id = 'optMinFill'; i.inputMode = 'decimal'; i.placeholder = '0'; i.style.width = '90px';
-      l.appendChild(i); l.appendChild(el('span', 'faint', tk(view.base))); d.appendChild(l);
-    }
-    if (features.has('order-take-back-after')) {
-      const l = el('label', 't-opt'); const t = el('span', null, 'Cancellable after');
-      const s = el('select'); s.id = 'optTakeBack';
-      for (const [v, w] of [['', 'Wallet default (~24h)'], ['3600', '1 hour'], ['86400', '1 day'], ['604800', '1 week']]) {
-        const o = el('option', null, w); o.value = v; s.appendChild(o);
-      }
-      s.onchange = updateLockNote;
-      t.appendChild(s); t.appendChild(el('small', null, 'Until then the resting order can be filled at your price.'));
-      l.appendChild(t); d.appendChild(l);
-    }
-    box.appendChild(d);
-  }
-
-  function updateLockNote() {
-    const ln = $('fLockNote');
-    if (!ln) return;
-    const noRest = $('optNoRest') && $('optNoRest').checked;
-    if (noRest) {
-      ln.textContent = 'Unfilled remainder returns immediately (nothing rests on the book).';
-      return;
-    }
-    const selVal = $('optTakeBack') && $('optTakeBack').value ? Number($('optTakeBack').value) : 86400;
-    ln.textContent = 'Resting limit locked until ~' + formatExpiry(selVal) + ', cancellable after.';
-  }
-
-  function maxPay() {
-    const pool = state.spendable || balances;
-    return Number(pool[payAsset()] || 0) / Math.pow(10, prec(payAsset()));
-  }
-
-  function amounts() {
-    const typedAsset = fixed === 'pay' ? payAsset() : recvAsset();
-    const typed = amountAtoms($(fixed === 'pay' ? 'fPay' : 'fReceive').value, prec(typedAsset));
-    const isBase = typedAsset === view.base;
-    if (type !== 'market') {
-      const pA = priceAtoms($('fPrice').value.trim(), prec(view.quote));
-      const one = 10n ** BigInt(prec(view.base));
-      return isBase ? { base: typed, quote: (typed * pA) / one, short: null } : { base: (typed * one) / pA, quote: typed, short: null };
-    }
-    if (!book || bookError || !bookLoaded) return isBase ? { base: typed, quote: null, short: null } : { base: null, quote: typed, short: null };
-    if (isBase) { const r = estimate(book, side, typed); return { base: typed, quote: r.quote, short: r.short ? r : null }; }
-    const r = estimateQuote(book, side, typed);
-    return { base: r.base, quote: typed, short: r.short ? r : null };
-  }
-
-  function tether() {
-    if (!$('fPay')) return;
-    let a = null;
-    try { a = amounts(); } catch { /* incomplete number */ }
-    const otherId = fixed === 'pay' ? 'fReceive' : 'fPay';
-    const otherAsset = fixed === 'pay' ? recvAsset() : payAsset();
-    const v = a ? (otherAsset === view.base ? a.base : a.quote) : null;
-    const o = $(otherId);
-    if (o && document.activeElement !== o) o.value = v != null && v > 0n ? units(v, otherAsset).replace(/,/g, '') : '';
-    paintEstimate(a);
-  }
-
-  function paintBalance() {
-    const b = $('fBal');
-    const phBal = $('phBal');
-    if (phBal && view) {
-      if (P.account()) {
-        phBal.hidden = false;
-        phBal.textContent = `Avail: ${fmtMagnitude(balances[view.base] || '0', prec(view.base))} ${tk(view.base)} · ${fmtMagnitude(balances[view.quote] || '0', prec(view.quote))} ${tk(view.quote)}`;
-      } else {
-        phBal.hidden = true;
-      }
-    }
-    if (!b || !view) return;
-    b.textContent = '';
-    if (!P.account()) {
-      b.hidden = true;
-      return;
-    }
-    b.hidden = false;
-    const mk = (h) => {
-      const item = el('span', 't-bal-item');
-      item.appendChild(el('span', 'faint', 'Avail ' + tk(h)));
-      item.appendChild(el('span', 'num', fmtMagnitude(balances[h] || '0', prec(h))));
-      return item;
-    };
-    b.appendChild(mk(view.base));
-    b.appendChild(mk(view.quote));
-  }
-
-  let needsHighImpactGuard = false;
-  let blockSubmitReason = null;
-  function updateGoDisabled() {
-    const go = $('fGo');
-    if (!go) return;
-    if (!P.account()) { go.disabled = false; return; }
-    go.disabled = busy || !!blockSubmitReason || (needsHighImpactGuard && !highImpactConfirmed);
-  }
-
-  function paintEstimate(a) {
-    const box = $('fEstimate'), go = $('fGo'), guard = $('fGuard');
-    if (!box || !view || !go) return;
-    box.textContent = '';
-    needsHighImpactGuard = false;
-    blockSubmitReason = null;
-    if (guard) guard.hidden = true;
-
-    const connected = !!P.account();
-    const amt = (atoms, h) => fmtMagnitude(atoms, prec(h)) + ' ' + tk(h);
-    if (!connected) {
-      go.textContent = 'Connect Wallet to Trade';
-      go.className = 't-go connect';
-    } else {
-      go.className = 't-go ' + side;
-      go.textContent = (a && a.base > 0n)
-        ? (side === 'buy' ? 'Buy ' : 'Sell ') + amt(a.base, view.base)
-        : (side === 'buy' ? 'Buy ' : 'Sell ') + tk(view.base);
-    }
-
-    const line = (k, v, cls = '') => {
-      const d = el('div', cls);
-      d.appendChild(el('span', null, k));
-      d.appendChild(el('span', null, v));
-      box.appendChild(d);
-    };
-
-    if (type === 'market') {
-      if (bookError) {
-        blockSubmitReason = 'Order book unavailable — retry before submitting';
-        box.appendChild(el('div', 't-est-high', blockSubmitReason));
-        resetHighImpactGuard();
-        updateGoDisabled();
-        return;
-      }
-      if (!bookLoaded || !book) {
-        blockSubmitReason = 'Loading order book…';
-        line('Order book', 'Loading…');
-        resetHighImpactGuard();
-        updateGoDisabled();
-        return;
-      }
-      if (!(side === 'buy' ? book.asks : book.bids).length) {
-        blockSubmitReason = 'No liquidity on the other side right now';
-        line('Order book', 'No ' + (side === 'buy' ? 'sellers' : 'buyers') + ' right now');
-        resetHighImpactGuard();
-        updateGoDisabled();
-        return;
-      }
-      if (a && a.short) {
-        box.appendChild(el('div', 't-est-warn', 'Partial depth: book can fill up to ' + amt(a.short.base, view.base) + ' now.'));
-      }
-      if (!a || !(a.base > 0n)) {
-        resetHighImpactGuard();
-        updateGoDisabled();
-        return;
-      }
-      const bUsd = priceUsd(view.base), qUsd = priceUsd(view.quote);
-      const refInQuote = (bUsd > 0 && qUsd > 0) ? (bUsd / qUsd) : null;
-      const imp = estimateMarketImpact(book, side, a.base, prec(view.base), prec(view.quote), refInQuote);
-      latestImpactDelta = imp.worstDelta || 0;
-
-      if (imp.avgPrice != null) line('Est. Avg Price', fmtDisplayPrice(imp.avgPrice) + ' ' + tk(view.quote));
-      if (imp.impactPct != null) {
-        const cls = imp.impactPct >= 5 ? 'est-high' : imp.impactPct >= 1 ? 'est-warn' : '';
-        line('Price Impact', imp.impactPct.toFixed(2) + '%', cls);
-      }
-      if (imp.worstPrice != null) line('Worst Price', fmtDisplayPrice(imp.worstPrice) + ' ' + tk(view.quote));
-      if (imp.refDeviationPct != null && imp.refDeviationPct >= 1) {
-        const cls = imp.refDeviationPct >= 5 ? 't-est-high' : 't-est-warn';
-        box.appendChild(el('div', cls, `Execution price is ${imp.refDeviationPct.toFixed(1)}% worse than reference market price.`));
-      }
-      if (imp.severity === 'high' && connected) {
-        // If impact worsened by >1% since user checked the box, force fresh confirmation.
-        if (highImpactConfirmed && confirmedImpactPct != null && latestImpactDelta > confirmedImpactPct + 1.0) {
-          resetHighImpactGuard();
-        }
-        needsHighImpactGuard = true;
-        if (guard) guard.hidden = false;
-      } else {
-        resetHighImpactGuard();
-      }
-      updateGoDisabled();
-      return;
-    }
-
-    // ---- Limit / Auction order: computed from ACTUAL rounded canonical signed price ----
-    resetHighImpactGuard();
-    if (!book || !a || !(a.base > 0n)) { updateGoDisabled(); return; }
-    let viewPriceAtoms;
-    try { viewPriceAtoms = priceAtoms($('fPrice').value.trim(), prec(view.quote)); } catch { updateGoDisabled(); return; }
-    let lim;
-    try {
-      lim = estimateLimitOrder(book, side, a.base, viewPriceAtoms, prec(view.base), prec(view.quote), {
-        inv,
-        canonQuotePrec: prec(canon.quote),
-        quoteAtoms: a.quote,
-      });
-    } catch (e) {
-      blockSubmitReason = (e && e.message) || 'Invalid limit price';
-      box.appendChild(el('div', 't-est-high', blockSubmitReason));
-      updateGoDisabled();
-      return;
-    }
-    if (lim.fillsNowBase > 0n) line('Fills now', amt(lim.fillsNowBase, view.base));
-    if (lim.restsBase > 0n && !($('optNoRest') && $('optNoRest').checked)) line('Rests on the book', amt(lim.restsBase, view.base));
-    line(side === 'buy' ? 'You pay at most' : 'You receive at least', amt(lim.totalQuote, view.quote));
-    updateGoDisabled();
-  }
-
-  async function submit() {
-    if (busy) return;
-    status.say('status', '');
-    if (!P.hasWallet()) { openConnectModal(); return; }
-    let params;
-    try {
-      const a = amounts();
-      const viewPriceAtoms = type !== 'market' ? priceAtoms($('fPrice').value.trim(), prec(view.quote)) : null;
-      const bUsd = priceUsd(view.base), qUsd = priceUsd(view.quote);
-      const refInQuote = (bUsd > 0 && qUsd > 0) ? (bUsd / qUsd) : null;
-      // Refresh live wallet features right before building capped market orders so a
-      // submit immediately after connect never misses `order-no-rest`.
-      const liveFeatures = (type === 'market' && slippageCap != null && P.account())
-        ? await P.features()
-        : features;
-      params = buildCanonicalOrder({
-        type, side, inv, canon,
-        baseAtoms: a.base,
-        quoteAtoms: a.quote,
-        viewPriceAtoms,
-        viewBasePrec: prec(view.base),
-        viewQuotePrec: prec(view.quote),
-        canonBasePrec: prec(canon.base),
-        canonQuotePrec: prec(canon.quote),
-        book, bookLoaded, bookError,
-        slippageCap,
-        supportsNoRest: liveFeatures.has('order-no-rest'),
-        highImpactConfirmed,
-        confirmedImpactPct,
-        refPriceInQuote: refInQuote,
-      });
-      if (type === 'limit') {
-        if ($('optPostOnly') && $('optPostOnly').checked) params.post_only = true;
-        if ($('optNoRest') && $('optNoRest').checked) params.rest = false;
-        if ($('optMinFill') && $('optMinFill').value) params.min_fill = minFillAtoms(amountAtoms($('optMinFill').value, prec(view.base)), inv, BigInt(params.price), prec(canon.base)).toString();
-        if ($('optTakeBack') && $('optTakeBack').value) params.take_back_after = Number($('optTakeBack').value);
-      }
-    } catch (e) { status.say('status err', e.message); return; }
-    busy = true; $('fGo').disabled = true;
-    try {
-      if (!P.account()) await P.connect();
-      if (!(await P.supports('placeOrder'))) throw new Error('this version of the wallet cannot trade here; update it from the downloads page');
-      status.say('status', 'Waiting for your approval in the wallet…');
-      const r = await P.request('placeOrder', params);
-      status.say('status ok', placedText(r));
-      $('fPay').value = ''; $('fReceive').value = '';
-      resetHighImpactGuard();
-      closeSheet();
-      refresh(); refreshBook();
-    } catch (e) {
-      const m = (e && e.message) || String(e);
-      status.say('status err', /reject|declin|denied/i.test(m) ? 'You declined in the wallet. Nothing was traded.' : m);
-    } finally { busy = false; if ($('fGo')) $('fGo').disabled = false; tether(); }
-  }
-
-  // ---- the phone: the ticket opens as a sheet from Buy or Sell ----
-  const openSheet = (s) => { side = s; renderForm(); $('ticketCard').classList.add('open'); $('shade').classList.add('open'); syncSheetInert(); };
-  function closeSheet() { $('ticketCard').classList.remove('open'); $('shade').classList.remove('open'); syncSheetInert(); }
-  $('phBuy').onclick = () => openSheet('buy');
-  $('phSell').onclick = () => openSheet('sell');
-  $('shade').onclick = closeSheet;
-  $('sheetClose').onclick = closeSheet;
-
-  // ---- Wallet state subscription ----
-  let wasConnected = !!P.account();
-  function readBalances() {
-    balances = state.held;
-    const nowConnected = !!P.account();
-    if (nowConnected !== wasConnected) {
-      wasConnected = nowConnected;
-      if (view) renderForm();
-      return;
-    }
-    paintBalance();
-  }
-  function readFeatures() {
-    const f = state.features;
-    const changed = [...f].sort().join() !== [...features].sort().join();
-    features = f;
-    if (changed && view) renderForm();
-  }
   function refreshOrders() {
     if (!view) return;
     const mkt = $('thisMarket').checked ? view : null;
@@ -1330,7 +1753,7 @@ export function mountPair(root, life) {
   else {
     fetchTickers().then((list) => { if (life.alive && !view && list.length) setPair(defaultPair(list)); }).catch(() => {});
   }
-  life.add(subscribe(() => { readBalances(); readFeatures(); refreshOrders(); readMode(); }));
+  life.add(subscribe(() => { ticket.syncWalletState(); refreshOrders(); readMode(); }));
   life.every(refreshBook, BOOK_POLL_MS);
   life.every(refreshData, DATA_POLL_MS);
 
@@ -1338,6 +1761,7 @@ export function mountPair(root, life) {
     onUrl() {
       const next = resolveInitialPair(location.search);
       if (next.kind === 'not-found') {
+        ticket.detachPair();
         renderNotFound(root, next.raw);
         return;
       }
