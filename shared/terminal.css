@@ -2,7 +2,7 @@
    Loaded after tokens.css. Buys green and sales amber, as in the wallets. */
 :root { --buy: #3ddc84; --sell: #f0a35e; --line2: #1d2129; }
 .term-page .wrap { max-width: 1500px; padding: 0 12px 70px; }
-.term-page .topbar { margin-bottom: 12px; }
+.term-page .topbar { max-width: 1180px; margin: 0 auto 12px; padding: 10px 24px; }
 .up { color: var(--buy); } .down { color: var(--sell); }
 .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .t-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
@@ -198,5 +198,8 @@ table.t-ord th.r, table.t-ord td.r { text-align: right; }
   .t-legend { display: none; }
   .t-stats .t-stat .v { font-size: 13px; }
   .t-stats { gap: 16px; }
+}
+@media (max-width: 720px) {
+  .term-page .topbar { padding: 8px 6px; }
 }
 @media (prefers-reduced-motion: reduce) { .t-ticket-card { transition: none; } }
