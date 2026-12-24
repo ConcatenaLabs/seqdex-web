@@ -21,29 +21,26 @@ sees unless the wallet is in developer mode or the site's override says otherwis
 (`?view=developer|default|wallet`, kept in the browser). Their words are in the
 default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
 
-- **Markets** (`index.html`, `js/markets-page.js`): the Tickers panel
-  (`js/tickers-panel.js` on `shared/tickers.js`), from the relay's one answer for every
-  market (`/seqob/v1/tickers`). Every market is two rows, its base priced in its quote
-  and the other way round, each figure turned round with it (last, high, low, 24-hour
-  change); volume is in the reference currency, the same for both rows. "Priced in" is the
-  shared asset chooser (`shared/asset-picker.js`, copied from the web wallet: a search box,
-  your assets first with their balances, Any pinned on top). "Priced in Any"
-  lists every asset once, BTC first and then by volume, with a row for each asset it
-  trades against; choosing an asset prices every market in it. A search matches either
-  side; favourites are kept in the browser; "You hold" keeps the assets the wallet
-  holds. A row opens its pair. A link to a pair on this page
-  (`index.html?pair=GOLD-USDX`) opens the pair's page.
-- **A pair** (`market.html?pair=GOLD-USDX`, `js/market-page.js`): the pair's last
-  price and day beside the Tickers panel (compact), the chart, the book and recent
-  trades, the order ticket, and your orders. The pair is shown the way round the link
-  names it, and ⇄ turns it round. A market's own direction (`orient`) is the
-  wallets' (`sequentia-web-wallet` `swap.js`, `canonicalPair`): the quote is the
-  pair's unit of account, BTC first, then the fiat stablecoins (USDX, then EURX, then
-  the bridged ones); between two other assets, the one whose id sorts first is the
-  base. The makers post in it, and every order goes to the wallet in it; a pair shown
-  the other way round reads the book in the market's direction and turns it round
-  for display (`invertBook`), and its ticket asks for what is spent on a buy and
-  received on a sale, so every amount the wallet is asked for is exact.
+- **Markets** (`index.html`, `js/markets-page.js`): the canonical single-row Markets
+  table (`js/tickers-panel.js` on `shared/tickers.js`), from the relay's one answer for
+  every market (`/seqob/v1/tickers`). Every market renders once in human display
+  orientation (`orientDisplay`: fiat stablecoins > BTC > SEQ/tSEQ > other assets, so
+  Bitcoin displays as `BTC / USDX`, never `USDX / BTC`). Horizontal quote chips
+  (`USDX · BTC · tSEQ · EURX · All`, defaulting to `USDX`) filter markets; columns are
+  sortable (`Market`, `Last Price` + `$USD`, `24h %`, `Spread`, `24h High / Low`,
+  `24h Volume`, `7d`), search is debounced across ticker/name/issuer/asset ID, inactive
+  and unverified pairs stay folded behind a toggle, rows are semantic `<a href>` links
+  paginated at 50/page with keyed in-place updates on 15s polls.
+- **A pair** (`market.html?pair=tSEQ-USDX`, `js/market-page.js`): a full-width
+  horizontal Market Header strip (searchable pair-switcher popover with `/` shortcut,
+  `⇄` direction flip, live price + `$USD`, 24h metrics, verified issuer and
+  `Supervised` badges) over a 3-column desktop workspace (`Chart | Order Book & Trades | Order Ticket`)
+  and bottom blotter (`Open orders | Balances | Trades | Order history`, defaulting to
+  `This market only`). Wire orientation (`orient` / `orientWire`) keeps BTC as quote for
+  wallet and `/seqob-pln` settlement, while display orientation (`orientDisplay`) and
+  view-oriented limit/market estimates (`estimateLimitOrder`, `estimateMarketImpact`)
+  compute strictly in the shown base and quote. `?pair=` accepts both verified tickers
+  and exact 64-hex asset IDs so unverified pairs always open the right market.
 - **The book.** Only orders the wallet settles in one step, merged
   (`shared/market-book.js`): between two Sequentia assets, the orders on `/seqob`
   that fill with their makers away (covenant orders on the chain, and orders resting
@@ -59,36 +56,31 @@ default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
   holds from the relay's fill records (the order rests again at the fill's output
   2k+1). Levels are grouped by price, with their running depth.
 - **Prices and the chart.** A price is the last trade, in the quote's own units; the
-  book's spread line reads "Spread <amount> · <percent> · Mid <price>"; a book whose best bid
-  is above its best ask is shown as it is. Totals are in the reference currency. The
-  ticker, the candles and the trades come from the relay in the pair's direction
-  (`/seqob/v1/market/{base}/{quote}/ticker|candles|trades`; that relay follows the
-  others, so every rail's trades are in them). The chart (`shared/chart.js`) shows
-  the price as candles or a step line over 1D, 1W, 1M, 3M, 1Y or All, with volume and
-  the indicators of `shared/indicators.js`, or the book's depth.
+  book's spread bar shows the last price (`≈ $USD`) alongside `Spread <amount> (<percent>)`.
+  Totals are in the reference currency (or quote asset when unpriced). Clicking any order
+  book row switches to Limit and fills the price. The chart (`shared/chart.js`) shows
+  traded candles or a step line across explicit intervals (`15m`, `1H`, `4H`, `1D`, `1W`),
+  with volume, colored indicator readouts (`shared/indicators.js`), or book depth.
 - **Trading.** `placeOrder` with the type, side, amount and, for a limit order, the
   price; the wallet reads the book itself, picks the orders, settles each, and rests
-  what a limit order does not fill. Order types and options beyond market and limit
-  (an auction, post only, nothing left resting, the smallest fill, when an order can
-  be taken back) are drawn only when the wallet lists them in `getCapabilities`'
-  `features`. The ticket's two amounts, **You pay** and **You receive**, are tethered: the one
-  typed stays, the other follows at the limit price for a limit order and by walking the book
-  (`estimate`, `estimateQuote`) for a market order, with "The book can fill up to … now." when it
-  cannot; 25%, 50%, 75% and Max fill You pay from what the wallet can pay. For a limit, the
-  estimate says what fills now and what rests, and the ticket says the wallet shows the exact
-  amounts.
-- **Your orders** (`js/orders-view.js`, on the pair's page and the portfolio):
-  `getOrders`, polled. Open orders show how much is filled, and either a button to
-  take back what is left (`cancelOrder`), once its time has run out, or from when it
-  can be. Trades are one row each, "Swapped … for …", reading "Sent" until the relay
-  calls them final (the block certified and its Bitcoin anchor buried), then
-  "Settled". Order history lists the orders filled or taken back.
-- **Portfolio** (`portfolio.html`, `js/portfolio-page.js`): one total in the reference
-  currency, then each asset's one figure wherever the wallet holds it (its `total`
-  where the wallet lists `balances-total`), BTC first, then by value, with what is
-  still arriving; your orders and trades; and the trades as a CSV file.
-- **Phone.** One column; the ticket opens as a sheet from Buy and Sell at the foot
-  of the screen; the Tickers panel opens from the pair's name.
+  what a limit order does not fill. Market orders preview **Est. Avg Price**, **Price
+  Impact %**, **Worst Price**, reference-price deviation warnings against `/prices`, a
+  confirmation guard above 5% impact, and an optional max-slippage cap when the wallet
+  supports `order-no-rest`. Limit orders surface lock expiry directly on the ticket and
+  preview immediate fills and resting amounts strictly in the displayed pair orientation.
+- **Open orders & balances** (`js/orders-view.js`, on the pair's page and the portfolio):
+  `getOrders`, polled. Open orders show fill progress and cancel controls once their lock
+  has elapsed; Balances shows available, in-order, and arriving figures; Trades show
+  settlement state (`Sending`, `Sent`, `Received`, `Settled`); Order history lists
+  completed or cancelled orders.
+- **Portfolio** (`portfolio.html`, `js/portfolio-page.js`): disconnected visitors see a
+  single Connect Portfolio hero card; connected visitors see four KPI cards (`Total Value`,
+  `Available`, `In Open Orders`, `Arriving`), a Top-5 + `Other` allocation rollup, an
+  assets table with `Hide small balances (< $1)` and deepest-liquid-market `Trade` routing,
+  plus orders, trades, and CSV export.
+- **Phone.** Compact sticky pair header with `Chart | Order Book | Trades` segmented tabs
+  above the fold, available balance above the sticky Buy/Sell bar, and a bottom-sheet
+  ticket with a close header.
 - **No rail on the page.** No word of a room, rail, operator, covenant or atom; the
   extension's `test/market/drive.mjs` reads the page's words in user mode.
 
@@ -334,14 +326,12 @@ which links a wallet to an account with `signMessage`) sets
 and is then offered, and looks for, only the connectors in `offer`, keeping the
 person's choice under its own key.
 
-The connect button opens a chooser with all four, each marked Ready, Connected,
-Not open (the web wallet), Pair or Paired (a phone), Not installed or Not
-running. The choice is kept in the browser; with none made, the extension is
-used when it is installed, else the daemon once it answers. The daemon's port is
-looked for only when it is the chosen wallet, while no wallet is there at all,
-and when the chooser opens: a page whose wallet is the extension never knocks on
-it. The chooser's words follow the default-mode contract
-(`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "Connect").
+The Connect Wallet button opens a smart-ranked Connect modal leading with the
+Sequentia Web Wallet (`Open Web Wallet & Connect`, with a live waiting view and tab
+switcher) and Ambra Mobile (`Scan QR`), folding desktop-only connectors (`Ambra Browser`
+when not installed, and `Sequentia Core`) under `More wallets` and hiding desktop-only
+connectors on mobile. The local daemon (`127.0.0.1:7419`) is never probed in the
+background unless it is the chosen connector or the user explicitly expands `More wallets`.
 
 ## Endpoints consumed
 
@@ -399,10 +389,11 @@ land there first, then in `sequentia-connect` for what it serves):
 Dark chassis (near-black, one family with the extension popup), Sequentia
 gold reserved for the on-chain surface and brand marks. Surface accents:
 LNDEX and Channels violet, on-chain gold, confidential teal, leaves lime; the
-default view settles every way at once and wears a neutral blue. Type: Space
-Grotesk for display and UI, IBM Plex Mono for numbers, books, and
-identifiers. The accent system is informational, not decorative: it encodes
-which settlement world the user is standing in.
+default view settles every way at once and wears a neutral blue, with green buys
+(`#3ddc84`) and coral-red sells (`#ff6b7a`). Type uses crisp system sans-serif and
+tabular monospace stacks (no external font requests). The accent system is
+informational, not decorative: it encodes which settlement world the user is
+standing in.
 
 Charts are drawn with TradingView Lightweight Charts, vendored unmodified in
 `shared/vendor/lightweight-charts` (Apache-2.0; a page that shows a chart shows its

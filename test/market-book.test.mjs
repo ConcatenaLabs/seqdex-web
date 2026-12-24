@@ -138,3 +138,96 @@ test('a smallest fill typed in the shown base becomes the canonical base, at the
   assert.equal(minFillAtoms(1n, true, 3n * 10n ** 8n, 8), 1n);
   assert.throws(() => minFillAtoms(1n, true, 0n, 8), /price above zero/);
 });
+
+test('orientDisplay separates human display orientation from wire orientation: BTC/USDX, never USDX/BTC or BTC/GOLD', async () => {
+  const { orientDisplay, orientWire } = await import('../shared/market-book.js');
+  const E = 'ee'.repeat(32);
+  const t2 = (h) => (h === E ? 'EURX' : tickerOf(h));
+  // Wire keeps BTC as quote for /seqob-pln; display puts USDX/EURX as quote!
+  assert.deepEqual(orientWire('BTC', U, t2), { base: U, quote: 'BTC' });
+  assert.deepEqual(orientDisplay('BTC', U, t2), { base: 'BTC', quote: U });
+  assert.deepEqual(orientDisplay(U, 'BTC', t2), { base: 'BTC', quote: U });
+  assert.deepEqual(orientDisplay('BTC', E, t2), { base: 'BTC', quote: E });
+  // Against GOLD, BTC is quote -> GOLD / BTC, NEVER BTC / GOLD
+  assert.deepEqual(orientDisplay('BTC', G, t2), { base: G, quote: 'BTC' });
+  assert.deepEqual(orientDisplay(G, 'BTC', t2), { base: G, quote: 'BTC' });
+  // Against tSEQ, USDX > BTC > tSEQ > GOLD
+  assert.deepEqual(orientDisplay(S, U, t2), { base: S, quote: U });
+  assert.deepEqual(orientDisplay(S, 'BTC', t2), { base: S, quote: 'BTC' });
+  assert.deepEqual(orientDisplay(G, S, t2), { base: G, quote: S });
+});
+
+test('estimateLimitOrder computes fillsNow, restsBase, and totalQuote strictly in view orientation for both inv=false and inv=true', async () => {
+  const { estimateLimitOrder, invertBook } = await import('../shared/market-book.js');
+  // Canonical wire book: USDX / BTC (base=USDX, quote=BTC).
+  // Ask: selling 50,000 USDX at 0.00002 BTC/USDX (total 1 BTC)
+  // Bid: buying 50,000 USDX at 0.0000198 BTC/USDX (total 0.99 BTC)
+  const ONE = 10n ** 8n;
+  const wireBook = {
+    asks: [{ price: 0.00002, size: 50000n * ONE, total: 1n * ONE, orders: 1 }],
+    bids: [{ price: 0.0000198, size: 50000n * ONE, total: 99_000_000n, orders: 1 }],
+  };
+
+  // Case 1: inv === false (viewing wire orientation USDX/BTC directly).
+  // Buy 60,000 USDX at limit 0.00002 BTC/USDX -> 50,000 USDX fills now, 10,000 USDX rests, pay at most 1.2 BTC.
+  const limDirect = estimateLimitOrder(wireBook, 'buy', 60000n * ONE, 2000n, 8, 8);
+  assert.equal(limDirect.fillsNowBase, 50000n * ONE);
+  assert.equal(limDirect.restsBase, 10000n * ONE);
+  assert.equal(limDirect.totalQuote, 120_000_000n); // 1.2 BTC
+
+  // Case 2: inv === true (human display BTC / USDX -> inverted book!).
+  // Inverted asks come from wire bids: selling 0.99 BTC for 50,000 USDX (price ~50,505.05 USDX/BTC).
+  // User places Buy 2 BTC at limit 51,000 USDX/BTC:
+  //   Fills now: 0.99 BTC (in view.base = BTC!)
+  //   Rests on book: 1.01 BTC (in view.base = BTC!)
+  //   You pay at most: 102,000 USDX (in view.quote = USDX!)
+  const viewBook = invertBook(wireBook);
+  const limInv = estimateLimitOrder(viewBook, 'buy', 2n * ONE, 51000n * ONE, 8, 8);
+  assert.equal(limInv.fillsNowBase, 99_000_000n); // 0.99 BTC
+  assert.equal(limInv.restsBase, 101_000_000n);  // 1.01 BTC
+  assert.equal(limInv.totalQuote, 102000n * ONE); // 102,000 USDX
+
+  // Sell 1.5 BTC at limit 49,000 USDX/BTC against inverted bid (1 BTC at 50,000 USDX/BTC):
+  //   Fills now: 1 BTC, rests: 0.5 BTC, receive at least: 73,500 USDX
+  const sellInv = estimateLimitOrder(viewBook, 'sell', 150_000_000n, 49000n * ONE, 8, 8);
+  assert.equal(sellInv.fillsNowBase, 1n * ONE);
+  assert.equal(sellInv.restsBase, 50_000_000n);
+  assert.equal(sellInv.totalQuote, 73500n * ONE);
+});
+
+test('estimateMarketImpact computes avgPrice, impactPct, worstPrice, refDeviationPct, severity, and slippage cap', async () => {
+  const { estimateMarketImpact, limitPriceForSlippage } = await import('../shared/market-book.js');
+  const ONE = 10n ** 8n;
+  const book = {
+    asks: [
+      { price: 100, size: 1n * ONE, total: 100n * ONE },
+      { price: 103, size: 1n * ONE, total: 103n * ONE },
+      { price: 115, size: 2n * ONE, total: 230n * ONE },
+    ],
+    bids: [{ price: 99, size: 2n * ONE, total: 198n * ONE }],
+  };
+  // Small buy within top level: 0% impact -> 'ok'
+  const ok = estimateMarketImpact(book, 'buy', 50_000_000n, 8, 8, 100);
+  assert.equal(ok.avgPrice, 100);
+  assert.equal(ok.worstPrice, 100);
+  assert.equal(ok.impactPct, 0);
+  assert.equal(ok.severity, 'ok');
+
+  // Medium buy across 2 levels: avg = 101.5, impact = 1.5% -> 'warn'
+  const warn = estimateMarketImpact(book, 'buy', 2n * ONE, 8, 8, 100);
+  assert.ok(Math.abs(warn.avgPrice - 101.5) < 1e-9);
+  assert.equal(warn.worstPrice, 103);
+  assert.ok(warn.impactPct > 1.49 && warn.impactPct < 1.51);
+  assert.equal(warn.severity, 'warn');
+
+  // Large buy across all 3 levels: avg = 433 / 4 = 108.25, impact = 8.25% -> 'high'
+  const high = estimateMarketImpact(book, 'buy', 4n * ONE, 8, 8, 100);
+  assert.ok(Math.abs(high.avgPrice - 108.25) < 1e-9);
+  assert.equal(high.worstPrice, 115);
+  assert.ok(high.impactPct > 8.2 && high.impactPct < 8.3);
+  assert.equal(high.severity, 'high');
+
+  // Slippage cap: +1% on 100 -> 101 * 1e8; -1% on 99 -> 98.01 * 1e8
+  assert.equal(limitPriceForSlippage(100, 'buy', 1, 8), 101n * ONE);
+  assert.equal(limitPriceForSlippage(99, 'sell', 1, 8), 98_0100_0000n);
+});

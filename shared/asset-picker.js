@@ -105,7 +105,12 @@ export function openPicker (anchorEl, items, onPick, opts = {}) {
     const t = el('span', 'swopt-tk', it.ticker)
     try { const tb = opts.badge && opts.badge(it.hex); if (tb) t.appendChild(tb) } catch {}
     const mid = el('div', 'swopt-mid'); mid.appendChild(el('div', 'swopt-name', it.name || ''))
-    if (it.split) { const sp = el('div', 'swopt-split'); sp.innerHTML = it.split; mid.appendChild(sp) }
+    if (it.split) {
+      const sp = el('div', 'swopt-split')
+      if (typeof Node !== 'undefined' && it.split instanceof Node) sp.appendChild(it.split)
+      else sp.textContent = String(it.split)
+      mid.appendChild(sp)
+    }
     const bal = el('div', 'swopt-bal')
     if (it.bal && it.bal.b) bal.appendChild(el('div', 'b', it.bal.b))
     if (it.bal && it.bal.r) bal.appendChild(el('div', 'r', it.bal.r))
@@ -115,7 +120,7 @@ export function openPicker (anchorEl, items, onPick, opts = {}) {
   }
   const add = (it) => { const b = rowFor(it); const i = shown.length; b.onmouseenter = () => { kbd = i; mark() }; listEl.appendChild(b); shown.push(it); optEls.push(b) }
   const draw = (q) => {
-    listEl.innerHTML = ''; kbd = -1; shown = []; optEls = []
+    listEl.textContent = ''; kbd = -1; shown = []; optEls = []
     const match = pickerMatches(items, q, { paste: opts.paste })
     if (!match.length) {
       listEl.appendChild(el('div', 'swopt-empty', !q && opts.synced && !opts.synced() ? PICKER_WORDS.syncing : PICKER_WORDS.none))

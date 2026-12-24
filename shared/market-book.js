@@ -3,30 +3,17 @@
 // the page fetches, this file arranges. Every amount stays in atoms (BigInt) until the
 // page formats it; prices are quote units per base unit (numbers, for display only).
 //
-// Sources, read the same way whichever way round a maker listed an order:
-//  - between two Sequentia assets, the orders on the on-chain book's relay that fill
-//    with their makers away: covenant orders on the chain, and orders resting as leaves
-//    in an operator's tree (`resting_leaf`), each listed at what its coin holds now. An
-//    order selling the base for the quote is an ask; one selling the quote for the base,
-//    listed on the reversed market, is a bid;
-//  - against BTC, the quotes of the makers who settle instantly (the pure-Lightning
-//    offers, `lightning.ln_direction` 2 or 3);
-//  - the two sides of a maker's pool (`pool`), each at what its coin holds above its
-//    reserve, when the wallet settles a pool's fill (`pools`): the pool's ask sells
-//    its base at the ask, its bid buys it at the bid.
-// Other offer families (interactive, cross-chain, confidential) are not in this view:
-// each needs a step or a choice the default view does not offer.
+// Orientation has two distinct roles:
+//  - Wire / relay orientation (`orient` / `orientWire`): matches the wallets'
+//    `canonicalPair` and `/seqob-pln` where BTC is quote.
+//  - Human display orientation (`orientDisplay`): fiat stablecoins quote BTC
+//    and all assets (`BTC / USDX` at ~$47,570, never `USDX / BTC` or `BTC / GOLD`).
 
 import { poolRowOf } from './pool-room.js';
 
 const big = (v) => BigInt(v ?? 0);
 
-// The orientation of a pair, the same as the wallets' (sequentia-web-wallet swap.js
-// `canonicalPair`), so a pair reads one way on every surface: the quote is the
-// pair's unit of account, BTC first, then the fiat stablecoins in QUOTE_RANK's
-// order; between two other assets, the one whose id sorts first is the base. The
-// Sequence token is one of those other assets. Returns { base, quote }. The
-// relay's makers post in this direction too.
+// Wire / relay orientation: BTC first, then fiat stablecoins, then id sort.
 export const QUOTE_RANK = Object.freeze({ USDX: 900, EURX: 890, 'EURC.E': 885, FEEUSD: 880, USDT: 870, USDC: 865, 'USDC.E': 864, USD: 860 });
 export function quoteRank(h, tickerOf = (x) => x) {
   if (h === 'BTC') return 1000;
@@ -37,11 +24,37 @@ export function orient(a, b, tickerOf = (h) => h) {
   if (ra !== rb) return ra > rb ? { base: b, quote: a } : { base: a, quote: b };
   return String(a) < String(b) ? { base: a, quote: b } : { base: b, quote: a };
 }
+export const orientWire = orient;
 
-// What each covenant order of a pair still holds, from the relay's fill records (`fills`
-// of either orientation): after a partial fill the order rests again at the fill's
-// output 2k+1, and the relay's listing keeps the amount it was signed with. Returns a map
-// "txid:vout" -> remainder atoms.
+// Human display orientation: USDX > EURX > bridged fiat > BTC > SEQ/tSEQ > other assets.
+// Ensures Bitcoin displays as `BTC / USDX` ($47,570), never `USDX / BTC` or `BTC / GOLD`.
+export const DISPLAY_QUOTE_RANK = Object.freeze({
+  USDX: 1000,
+  EURX: 950,
+  USDC: 930,
+  'USDC.E': 925,
+  USDT: 920,
+  USD: 915,
+  FEEUSD: 910,
+  EURC: 905,
+  'EURC.E': 900,
+  BTC: 800,
+  SEQ: 700,
+  TSEQ: 700,
+});
+export function displayQuoteRank(h, tickerOf = (x) => x) {
+  if (h === 'BTC') return DISPLAY_QUOTE_RANK.BTC;
+  return DISPLAY_QUOTE_RANK[String(tickerOf(h) || '').toUpperCase()] || 400;
+}
+export function orientDisplay(a, b, tickerOf = (h) => h) {
+  const ra = displayQuoteRank(a, tickerOf), rb = displayQuoteRank(b, tickerOf);
+  if (ra !== rb) return ra > rb ? { base: b, quote: a } : { base: a, quote: b };
+  const ta = String(tickerOf(a) || a).toUpperCase(), tb = String(tickerOf(b) || b).toUpperCase();
+  if (ta !== tb) return ta < tb ? { base: a, quote: b } : { base: b, quote: a };
+  return String(a) < String(b) ? { base: a, quote: b } : { base: b, quote: a };
+}
+
+// What each covenant order of a pair still holds, from the relay's fill records.
 export function remaindersOf(fills) {
   const m = new Map();
   for (const f of fills || []) {
@@ -68,8 +81,6 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
     return { side: bid ? 'bid' : 'ask', size, total, price: (Number(total) / Number(size)) * scale, id: o.offer_id };
   }
   if (o.pool) {
-    // A side of a maker's pool, at what its coin holds above its reserve (the relay's
-    // live size). Listed only when the wallet settles a pool's fill (`pools`).
     return pools ? poolRowOf(o, { base, quote, basePrec, quotePrec }) : null;
   }
   const ct = o.covenant || o.resting_leaf;
@@ -78,9 +89,6 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
   if (num <= 0n || den <= 0n) return null;
   let locked;
   if (o.resting_leaf) {
-    // What the coin it rests at holds now: the relay's live size (statuses[i]), which
-    // is 0 while its operator cannot be asked, else the locator the relay moves at
-    // every fill.
     locked = big(o._active ?? ct.value);
   } else {
     const at = `${ct.covenant_txid}:${Number(ct.covenant_vout || 0)}`;
@@ -89,12 +97,10 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
   if (locked <= 0n) return null;
   const sells = String(o.offer_asset || '').toLowerCase(), wants = String(o.want_asset || '').toLowerCase();
   if (sells === base && wants === quote) {
-    // An ask: `locked` base for ceil(locked * num / den) quote.
     const total = (locked * num + den - 1n) / den;
     return { side: 'ask', size: locked, total, price: (Number(num) / Number(den)) * scale, id: o.offer_id };
   }
   if (sells === quote && wants === base) {
-    // A bid: `locked` quote for ceil(locked * num / den) base.
     const size = (locked * num + den - 1n) / den;
     return { side: 'bid', size, total: locked, price: (Number(den) / Number(num)) * scale, id: o.offer_id };
   }
@@ -123,8 +129,6 @@ export function mergeBook(offers, opts) {
   return { asks, bids, best: { ask: asks[0] ? asks[0].price : null, bid: bids[0] ? bids[0].price : null } };
 }
 
-// A price typed by the user, in quote units per base unit, as quote atoms per whole base
-// unit (the wallet's `price`). Digits and one point only.
 export function priceAtoms(str, quotePrec) {
   str = String(str || '').trim();
   if (!/^\d+(\.\d+)?$/.test(str)) throw new Error('enter a valid price');
@@ -135,35 +139,28 @@ export function priceAtoms(str, quotePrec) {
   return v;
 }
 
-// An amount typed by the user, in base units, as base atoms.
 export function amountAtoms(str, basePrec) {
   str = String(str || '').trim();
   if (!/^\d+(\.\d+)?$/.test(str)) throw new Error('enter a valid amount');
   const [i, f = ''] = str.split('.');
   if (f.length > basePrec) throw new Error('the amount takes at most ' + basePrec + ' decimals');
   const v = BigInt(i) * 10n ** BigInt(basePrec) + BigInt((f + '0'.repeat(basePrec)).slice(0, basePrec) || '0');
-  if (v <= 0n) throw new Error('enter an amount above zero');
+  if (v <= 0n) throw new Error('enter a amount above zero'.replace('a amount', 'an amount'));
   return v;
 }
 
-// A smallest fill typed in the base of the pair as shown, as the canonical order's base atoms.
-// When the view is the canonical market inverted, what is typed is the canonical quote: it
-// becomes the canonical base it buys at the order's price (quote atoms per whole canonical
-// base), rounded up so no fill is smaller than asked.
-export function minFillAtoms(typedAtoms, inverted, priceAtoms, canonBasePrec) {
+export function minFillAtoms(typedAtoms, inverted, priceAtomsVal, canonBasePrec) {
   const a = BigInt(typedAtoms);
   if (!inverted) return a;
-  const p = BigInt(priceAtoms);
+  const p = BigInt(priceAtomsVal);
   if (p <= 0n) throw new Error('enter a price above zero');
   const unit = 10n ** BigInt(canonBasePrec);
   return (a * unit + p - 1n) / p;
 }
 
-// What a market order of `amount` base atoms would take from the book, for the form's
-// estimate only (the wallet plans the trade itself): base atoms it reaches and the quote
-// atoms they cost, walking levels from the best.
+// Walks book levels from the best for a market order of `amount` base atoms.
 export function estimate(book, side, amount) {
-  const levels = side === 'buy' ? book.asks : book.bids;
+  const levels = side === 'buy' ? (book.asks || []) : (book.bids || []);
   let left = big(amount), base = 0n, quote = 0n;
   for (const l of levels) {
     if (left <= 0n) break;
@@ -175,9 +172,77 @@ export function estimate(book, side, amount) {
   return { base, quote, short: left > 0n };
 }
 
-// The book read the other way round: the quote becomes the base. An ask (base for quote)
-// becomes a bid of the quote at the inverse price, its size the quote it would take; a
-// bid becomes an ask. Each side is sorted best first, with its running depth again.
+// View-oriented limit-order preview: always computes strictly in `view`
+// orientation (base/quote/side as shown on screen), eliminating inverted-pair bugs.
+export function estimateLimitOrder(viewBook, side, amountBaseAtoms, limitPriceAtoms, basePrec, quotePrec) {
+  const amt = big(amountBaseAtoms);
+  const pAtoms = big(limitPriceAtoms);
+  if (amt <= 0n || pAtoms <= 0n) {
+    return { fillsNowBase: 0n, fillsNowQuote: 0n, restsBase: 0n, totalQuote: 0n, avgFillPrice: null };
+  }
+  const lp = Number(pAtoms) / Math.pow(10, quotePrec);
+  const rawLevels = viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : [];
+  const matching = side === 'buy'
+    ? rawLevels.filter((l) => l.price <= lp * (1 + 1e-9))
+    : rawLevels.filter((l) => l.price >= lp * (1 - 1e-9));
+  const r = estimate({ asks: matching, bids: matching }, side, amt);
+  const fillsNowBase = r.base;
+  const fillsNowQuote = r.quote;
+  const restsBase = amt > fillsNowBase ? amt - fillsNowBase : 0n;
+  const oneBase = 10n ** BigInt(basePrec);
+  const totalQuote = (amt * pAtoms) / oneBase;
+  const avgFillPrice = fillsNowBase > 0n
+    ? (Number(fillsNowQuote) / Math.pow(10, quotePrec)) / (Number(fillsNowBase) / Math.pow(10, basePrec))
+    : null;
+  return { fillsNowBase, fillsNowQuote, restsBase, totalQuote, avgFillPrice };
+}
+
+// View-oriented market-order impact & worst-price preview.
+// `refPriceInQuote` is optional external reference price (base priced in quote) from `/prices`.
+export function estimateMarketImpact(viewBook, side, amountBaseAtoms, basePrec, quotePrec, refPriceInQuote = null) {
+  const levels = viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : [];
+  let left = big(amountBaseAtoms), base = 0n, quote = 0n, worstPrice = null;
+  const bestPrice = levels.length ? levels[0].price : null;
+  for (const l of levels) {
+    if (left <= 0n) break;
+    if (l.size <= 0n) continue;
+    const take = left < l.size ? left : l.size;
+    base += take;
+    quote += (l.total * take) / l.size;
+    worstPrice = l.price;
+    left -= take;
+  }
+  const avgPrice = base > 0n
+    ? (Number(quote) / Math.pow(10, quotePrec)) / (Number(base) / Math.pow(10, basePrec))
+    : null;
+  let impactPct = null;
+  if (avgPrice != null && bestPrice != null && bestPrice > 0) {
+    const raw = side === 'buy'
+      ? ((avgPrice - bestPrice) / bestPrice) * 100
+      : ((bestPrice - avgPrice) / bestPrice) * 100;
+    impactPct = Math.max(0, raw);
+  }
+  let refDeviationPct = null;
+  if (avgPrice != null && refPriceInQuote != null && refPriceInQuote > 0) {
+    refDeviationPct = side === 'buy'
+      ? ((avgPrice - refPriceInQuote) / refPriceInQuote) * 100
+      : ((refPriceInQuote - avgPrice) / refPriceInQuote) * 100;
+  }
+  const worstDelta = Math.max(impactPct || 0, refDeviationPct || 0);
+  const severity = worstDelta >= 5 ? 'high' : worstDelta >= 1 ? 'warn' : 'ok';
+  return { base, quote, short: left > 0n, bestPrice, avgPrice, worstPrice, impactPct, refDeviationPct, severity };
+}
+
+// Slippage-capped limit price (quote atoms per whole base unit) from best price.
+export function limitPriceForSlippage(bestPrice, side, maxSlippagePct, quotePrec) {
+  if (!(bestPrice > 0) || !(maxSlippagePct > 0)) return null;
+  const factor = side === 'buy' ? (1 + maxSlippagePct / 100) : Math.max(1e-9, 1 - maxSlippagePct / 100);
+  const target = bestPrice * factor;
+  const str = target.toFixed(quotePrec);
+  return priceAtoms(str, quotePrec);
+}
+
+// The book read the other way round: the quote becomes the base.
 export function invertBook(book) {
   const flip = (l) => ({ ...l, price: l.price > 0 ? 1 / l.price : 0, size: l.total, total: l.size });
   const run = (levels) => { let d = 0n; for (const l of levels) { d += l.size; l.depth = d; } return levels; };
@@ -186,10 +251,6 @@ export function invertBook(book) {
   return { asks, bids, best: { ask: asks[0] ? asks[0].price : null, bid: bids[0] ? bids[0].price : null } };
 }
 
-// What the wallet holds of each asset, one figure as the wallet shows it: its `total` where it
-// answers one (getCapabilities' 'balances-total'), else its coins on the chain and its leaves
-// (getBalances' `leaves`), and BTC on the chain and on the Bitcoin ark where the wallet answers
-// that apart (`btc_ark`, Ambra mobile).
 export function spendableOf(b) {
   if (b && b.total && typeof b.total === 'object') return { ...b.total };
   const out = {};
@@ -202,11 +263,8 @@ export function spendableOf(b) {
   return out;
 }
 
-// The other way round from `estimate`: the base a market order gets for paying (a buy) or must
-// give to receive (a sale) `quoteAtoms` of the quote, walking the levels from the best.
-// -> { base, quote, short } in atoms, short when the book holds less than asked.
 export function estimateQuote(book, side, quoteAtoms) {
-  const levels = side === 'buy' ? book.asks : book.bids;
+  const levels = side === 'buy' ? (book.asks || []) : (book.bids || []);
   let left = BigInt(quoteAtoms ?? 0), base = 0n, quote = 0n;
   for (const l of levels) {
     if (left <= 0n) break;

@@ -186,9 +186,8 @@ export function onProvider(fn) {
 }
 if (typeof window !== 'undefined') window.addEventListener('sequentia#initialized', () => { emitPresence(); fireReady(); });
 
-// The daemon is looked for when it is the wallet chosen, or while no wallet is there at
-// all (every few seconds, so starting it after the page opened is enough), and whenever
-// the chooser opens. A page whose wallet is the extension never knocks on the port.
+// The daemon is looked for only when the user explicitly chose it (or probes on demand
+// from the Connect modal). Ordinary visitors never trigger background 127.0.0.1 requests.
 const presence = new Set();
 export function onPresence(fn) { presence.add(fn); }
 function emitPresence() { for (const fn of presence) { try { fn(); } catch {} } }
@@ -200,7 +199,7 @@ async function probeLocal() {
   fireReady();
   return ok;
 }
-const wantsLocal = () => offered('local') && (chosen === 'local' || (!chosen && !here('extension')));
+const wantsLocal = () => offered('local') && chosen === 'local';
 // The extension's inpage script runs before the page's own, so whether it is there is
 // known at load; one that lands later is announced by its event.
 export const localReady = wantsLocal() ? probeLocal() : Promise.resolve(false);
@@ -218,10 +217,13 @@ const wantsWebWallet = () => offered('webwallet') && (chosen === 'webwallet' || 
 export const webWalletReady = wantsWebWallet() ? probeWebWallet() : Promise.resolve(false);
 export const probeWebWalletNow = probeWebWallet;
 export const probeLocalNow = probeLocal;
-if (typeof setInterval !== 'undefined') setInterval(() => {
-  if (wantsLocal()) probeLocal();
-  if (offered('webwallet') && !CONNECTORS.webwallet.present() && (chosen === 'webwallet' || (!chosen && !hasWallet()))) probeWebWallet();
-}, 5000);
+if (typeof setInterval !== 'undefined') {
+  const _t = setInterval(() => {
+    if (wantsLocal()) probeLocal();
+    if (offered('webwallet') && !CONNECTORS.webwallet.present() && (chosen === 'webwallet' || (!chosen && !hasWallet()))) probeWebWallet();
+  }, 5000);
+  if (_t && typeof _t.unref === 'function') _t.unref();
+}
 
 const watched = new WeakSet();
 export function watchEvents() {
@@ -268,7 +270,7 @@ export async function rails() {
 }
 
 // The words a page uses when no wallet is there to trade with.
-export const NO_WALLET = 'Trading needs a wallet: the Sequentia web wallet, Ambra mobile, Ambra browser, or Sequentia Core on this computer through sequentia-connect.';
+export const NO_WALLET = 'Connect a wallet to trade.';
 
 // ---- typed helpers over the raw protocol (only what the site calls) ----
 export const getBalances = () => request('getBalances');

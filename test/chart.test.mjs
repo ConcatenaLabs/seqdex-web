@@ -60,7 +60,7 @@ test('the seven-day line leaves out the time before the first trade', () => {
   const up = sparkSvg([0, 0, 1, 2, 3]);
   assert.match(up, /stroke="#3ddc84"/);
   assert.equal((up.match(/,/g) || []).length, 3);
-  assert.match(sparkSvg([3, 2]), /stroke="#f0a35e"/);
+  assert.match(sparkSvg([3, 2]), /stroke="#ff6b7a"/);
   assert.doesNotMatch(sparkSvg([0, 0]), /polyline/);
 });
 
@@ -89,4 +89,11 @@ test('a flat price keeps a readable scale, a moving one its own', () => {
   assert.equal(padFlat(moving), moving);
   assert.equal(padFlat(null), null);
   assert.deepEqual(padFlat({ priceRange: { minValue: 0, maxValue: 0 } }).priceRange, { minValue: -1, maxValue: 1 });
+});
+
+test('explicit trader candle intervals include 15m, 1H, 4H, 1D, 1W', async () => {
+  const { INTERVALS, intervalOf } = await import('../shared/chart.js');
+  assert.deepEqual(INTERVALS.map((x) => x.key), ['15m', '1H', '4H', '1D', '1W']);
+  assert.equal(intervalOf('4H').interval, 14400);
+  assert.equal(intervalOf('unknown').key, '1H');
 });

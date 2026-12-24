@@ -17,6 +17,6 @@ export function placedText(r) {
   if (r && r.order) parts.push(r.filled ? 'Your order for the rest is on the book.' : 'Your order is on the book.');
   if (r && r.order_error) parts.push('The rest was not placed: ' + r.order_error + '.');
   if (r && r.failed && r.failed.length) parts.push(r.failed.length + ' order' + (r.failed.length === 1 ? ' was' : 's were') + ' taken by someone else first; nothing of yours moved for ' + (r.failed.length === 1 ? 'it' : 'them') + '.');
-  parts.push('Follow it under Your orders.');
+  parts.push('Follow it under Open orders.');
   return parts.join(' ');
 }
