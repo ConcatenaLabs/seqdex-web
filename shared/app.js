@@ -52,25 +52,57 @@ export function developerView(mode) {
   return o ? o === 'developer' : mode === 'developer';
 }
 
+const ECOSYSTEM_NAV = [
+  ['/wallet/', 'Wallet', false, 'sequentia-web-wallet'],
+  ['/dex/', 'SeqDEX', true, null],
+  ['/pools/', 'Pools', false, null],
+  ['/explorer/', 'Explorer', false, null],
+  ['/faucet', 'Faucet', false, null],
+];
+
+function buildEcosystemTopbar() {
+  const header = el('header', 'seq-topbar');
+  const inner = el('div', 'seq-topbar-in');
+
+  const brand = el('a', 'seq-topbar-brand');
+  brand.href = '/';
+  const logo = document.createElement('img');
+  logo.src = '/explorer/img/icons/SequentiaTestnet-menu-logo.svg';
+  logo.alt = '';
+  logo.width = 32;
+  logo.height = 32;
+  brand.appendChild(logo);
+  brand.appendChild(el('span', null, 'Sequentia'));
+  inner.appendChild(brand);
+
+  const ecoNav = el('nav', 'seq-topbar-nav');
+  ecoNav.setAttribute('aria-label', 'Sequentia ecosystem');
+  for (const [href, label, current, target] of ECOSYSTEM_NAV) {
+    const a = el('a', 'seq-topbar-link', label);
+    a.href = href;
+    if (current) a.setAttribute('aria-current', 'page');
+    if (target) a.target = target;
+    ecoNav.appendChild(a);
+  }
+  inner.appendChild(ecoNav);
+
+  const right = el('div', 'seq-topbar-right');
+  inner.appendChild(right);
+
+  header.appendChild(inner);
+  return { header, right };
+}
+
 export async function initChrome(active) {
   const bar = document.querySelector('.topbar');
   const here = location.pathname.split('/').pop() || 'index.html';
 
-  const mark = el('a', 'wordmark');
-  mark.href = 'index.html';
-  const d = el('span', 'dot'); mark.appendChild(d);
-  mark.appendChild(document.createTextNode('SeqDEX'));
-  const t = el('small', null, 'testnet'); mark.appendChild(t);
-  bar.appendChild(mark);
-
-  const bo = el('a', 'builton');
-  bo.href = 'https://sequentia.io'; bo.target = '_blank'; bo.rel = 'noopener';
-  bo.title = 'SeqDEX runs on the Sequentia network';
-  bo.appendChild(el('span', null, 'on'));
-  const li = document.createElement('img');
-  li.src = 'shared/sequentia-logo.svg'; li.alt = 'Sequentia'; li.className = 'sqlogo';
-  bo.appendChild(li);
-  bar.appendChild(bo);
+  let ecoRight = document.querySelector('.seq-topbar-right');
+  if (!document.querySelector('.seq-topbar')) {
+    const built = buildEcosystemTopbar();
+    document.body.prepend(built.header);
+    ecoRight = built.right;
+  }
 
   const nav = el('nav', 'nav');
   nav.id = 'devNav';
@@ -98,9 +130,8 @@ export async function initChrome(active) {
   if (here === 'pools.html' || active === 'pools.html') poolLink.classList.add('on');
   bar.appendChild(nav);
   markNav(active || here);
-  bar.appendChild(el('span', 'spacer'));
   // The developer view's links are drawn only in the developer view; the default view
-  // has no navigation beyond the wordmark, which leads to the markets.
+  // shows only Markets and Portfolio.
   const showDev = (mode) => {
     const dev = developerView(mode);
     if (dev) { for (const a of links) if (!a.isConnected) nav.appendChild(a); }
@@ -112,17 +143,18 @@ export async function initChrome(active) {
   };
   showDev(null);
 
+  const connectHost = ecoRight || bar;
   const btn = el('button', 'connect-btn');
   btn.id = 'btnConnect';
   btn.type = 'button';
-  bar.appendChild(btn);
+  connectHost.appendChild(btn);
   renderConnect(btn, null, P.hasWallet());
 
   // The chooser: every wallet this site connects to, each with whether it is there.
   const menu = el('div', 'connect-menu');
   menu.id = 'connectMenu';
   menu.hidden = true;
-  bar.appendChild(menu);
+  connectHost.appendChild(menu);
   const drawMenu = async () => {
     menu.textContent = '';
     menu.appendChild(el('p', 'faint', 'Connect with'));
