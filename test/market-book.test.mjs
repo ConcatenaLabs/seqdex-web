@@ -484,3 +484,158 @@ test('malformed offers (price <= 0, size <= 0, or bad pool ask_den === 0) are sk
   assert.equal(inv.bids.length, 2);
   assert.ok(inv.asks[0].price > 0 && Number.isFinite(inv.asks[0].price));
 });
+
+test('buildCanonicalOrder attaches display_base/display_quote only when inverted and orderDisplayRow projects Open orders consistently', async () => {
+  const { buildCanonicalOrder, priceAtoms } = await import('../shared/market-book.js');
+  const { orderDisplayRow } = await import('../js/orders-view.js');
+  const ONE = 10n ** 8n;
+  const YUSD = '11'.repeat(32);
+  const XTEST = '22'.repeat(32);
+  const names = { [YUSD]: 'YUSD', [XTEST]: 'XTEST', [U]: 'USDX', BTC: 'BTC' };
+  const tkFn = (h) => names[h] || h;
+  const precFn = () => 8;
+  const isVerifiedFn = () => true;
+
+  // Non-inverted order omits display_base/display_quote.
+  const canonOrd = buildCanonicalOrder({
+    type: 'limit', side: 'sell', inv: false, canon: { base: G, quote: U },
+    baseAtoms: 1n * ONE, quoteAtoms: 100n * ONE, viewPriceAtoms: priceAtoms('100', 8),
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: { asks: [], bids: [] }, bookLoaded: true,
+  });
+  assert.equal('display_base' in canonOrd, false);
+  assert.equal('display_quote' in canonOrd, false);
+
+  // Inverted limit sale of 10 XTEST at 2 YUSD (canonical Buy 20 YUSD at 0.5 XTEST) emits display orientation hint.
+  const invLim = buildCanonicalOrder({
+    type: 'limit', side: 'sell', inv: true, canon: { base: YUSD, quote: XTEST },
+    baseAtoms: 10n * ONE, quoteAtoms: 20n * ONE, viewPriceAtoms: priceAtoms('2', 8),
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: { asks: [], bids: [] }, bookLoaded: true,
+  });
+  assert.equal(invLim.base, YUSD);
+  assert.equal(invLim.quote, XTEST);
+  assert.equal(invLim.side, 'buy');
+  assert.equal(invLim.display_base, XTEST);
+  assert.equal(invLim.display_quote, YUSD);
+
+  // Inverted market order (both capped and uncapped) emits display orientation hint.
+  const invBook = {
+    asks: [{ price: 2.0, size: 50n * ONE, total: 100n * ONE }],
+    bids: [{ price: 1.9, size: 50n * ONE, total: 95n * ONE }],
+  };
+  const invMktCapped = buildCanonicalOrder({
+    type: 'market', side: 'sell', inv: true, canon: { base: YUSD, quote: XTEST },
+    baseAtoms: 10n * ONE, quoteAtoms: 19n * ONE,
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: invBook, bookLoaded: true, slippageCap: 1, supportsNoRest: true,
+  });
+  assert.equal(invMktCapped.display_base, XTEST);
+  assert.equal(invMktCapped.display_quote, YUSD);
+  const invMktUncapped = buildCanonicalOrder({
+    type: 'market', side: 'sell', inv: true, canon: { base: YUSD, quote: XTEST },
+    baseAtoms: 10n * ONE, quoteAtoms: 19n * ONE,
+    viewBasePrec: 8, viewQuotePrec: 8, canonBasePrec: 8, canonQuotePrec: 8,
+    book: invBook, bookLoaded: true, slippageCap: null, supportsNoRest: true,
+  });
+  assert.equal(invMktUncapped.display_base, XTEST);
+  assert.equal(invMktUncapped.display_quote, YUSD);
+
+  // Open orders row projection: canonical Buy 20 YUSD at 0.5 XTEST with wallet display metadata.
+  const ordWithDisp = {
+    market: { base: YUSD, quote: XTEST },
+    side: 'buy',
+    amount: (20n * ONE).toString(),
+    filled: (8n * ONE).toString(),
+    price: (50_000_000n).toString(),
+    display: {
+      inverted: true,
+      market: { base: XTEST, quote: YUSD },
+      side: 'sell',
+      amount: (10n * ONE).toString(),
+      filled: (4n * ONE).toString(),
+      price: (200_000_000n).toString(),
+      price_text: '2',
+    },
+  };
+  // Active inverted market view renders Sell 10 XTEST at 2 YUSD (40% filled), preserving wallet price_text.
+  const onInvMarket = orderDisplayRow(ordWithDisp, { market: { base: XTEST, quote: YUSD }, precFn, tkFn, isVerifiedFn });
+  assert.equal(onInvMarket.inverted, true);
+  assert.deepEqual(onInvMarket.market, { base: XTEST, quote: YUSD });
+  assert.equal(onInvMarket.side, 'sell');
+  assert.equal(onInvMarket.amount, 10n * ONE);
+  assert.equal(onInvMarket.filled, 4n * ONE);
+  assert.equal(onInvMarket.priceText, '2 YUSD');
+
+  // Sub-atom wallet price_text (e.g. ~0.000000003334) is preserved verbatim instead of collapsing to 0.00000000.
+  const subAtomDisp = orderDisplayRow({
+    market: { base: YUSD, quote: XTEST },
+    side: 'sell',
+    amount: '1000000000',
+    filled: '0',
+    price: '30000000000000000',
+    display: {
+      inverted: true,
+      market: { base: XTEST, quote: YUSD },
+      side: 'buy',
+      amount: '300000000000000000',
+      filled: '0',
+      price: null,
+      price_text: '~0.000000003334',
+    },
+  }, { market: { base: XTEST, quote: YUSD }, precFn, tkFn, isVerifiedFn });
+  assert.equal(subAtomDisp.priceText, '~0.000000003334 YUSD');
+
+  // Legacy wallet without o.display: inverted buy rounds partial fills upward (matching credit) and
+  // caps below 100% while holds > 0.
+  const legacyInvBuy = orderDisplayRow({
+    market: { base: YUSD, quote: XTEST },
+    side: 'sell',
+    amount: '10',
+    filled: '1',
+    holds: '9',
+    price: '50000000',
+  }, { market: { base: XTEST, quote: YUSD }, precFn, tkFn, isVerifiedFn });
+  assert.equal(legacyInvBuy.side, 'buy');
+  assert.equal(legacyInvBuy.amount, 5n);
+  assert.equal(legacyInvBuy.filled, 1n);
+
+  const legacyNearFull = orderDisplayRow({
+    market: { base: YUSD, quote: XTEST },
+    side: 'sell',
+    amount: '3',
+    filled: '2',
+    holds: '1',
+    price: '50000000',
+    fills: [{ credit: '1' }, { credit: '1' }],
+  }, { market: { base: XTEST, quote: YUSD }, precFn, tkFn, isVerifiedFn });
+  assert.equal(legacyNearFull.amount, 2n);
+  assert.equal(legacyNearFull.filled, 1n);
+
+  // Portfolio / all-markets view (market = null) honors wallet o.display.
+  const allMarkets = orderDisplayRow(ordWithDisp, { market: null, precFn, tkFn, isVerifiedFn });
+  assert.equal(allMarkets.side, 'sell');
+  assert.deepEqual(allMarkets.market, { base: XTEST, quote: YUSD });
+  assert.equal(allMarkets.amount, 10n * ONE);
+
+  // Active canonical market view renders canonical Buy 20 YUSD at 0.5 XTEST.
+  const onCanonMarket = orderDisplayRow(ordWithDisp, { market: { base: YUSD, quote: XTEST }, precFn, tkFn, isVerifiedFn });
+  assert.equal(onCanonMarket.inverted, false);
+  assert.equal(onCanonMarket.side, 'buy');
+  assert.equal(onCanonMarket.amount, 20n * ONE);
+
+  // Older wallet without o.display on wire-canonical USDX / BTC falls back to orientDisplay (BTC / USDX).
+  const btcUsdxOrd = {
+    market: { base: U, quote: 'BTC' },
+    side: 'sell',
+    amount: (47570n * ONE).toString(),
+    filled: '0',
+    price: '2103',
+  };
+  const natRow = orderDisplayRow(btcUsdxOrd, { market: null, precFn, tkFn, isVerifiedFn });
+  assert.equal(natRow.inverted, true);
+  assert.deepEqual(natRow.market, { base: 'BTC', quote: U });
+  assert.equal(natRow.side, 'buy');
+  assert.ok(natRow.amount > 0n);
+  assert.match(natRow.priceText, /USDX$/);
+});
