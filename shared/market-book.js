@@ -356,6 +356,7 @@ export function buildCanonicalOrder({
   refPriceInQuote = null,
 }) {
   const cs = inv ? (side === 'buy' ? 'sell' : 'buy') : side;
+  const displayHint = inv ? { display_base: canon.quote, display_quote: canon.base } : {};
   const bAmt = baseAtoms != null ? big(baseAtoms) : 0n;
   const qAmt = quoteAtoms != null ? big(quoteAtoms) : 0n;
 
@@ -398,9 +399,10 @@ export function buildCanonicalOrder({
         amount: amount.toString(),
         price: capCanonPrice.toString(),
         rest: false,
+        ...displayHint,
       };
     }
-    return { type: 'market', base: canon.base, quote: canon.quote, side: cs, amount: amount.toString() };
+    return { type: 'market', base: canon.base, quote: canon.quote, side: cs, amount: amount.toString(), ...displayHint };
   }
 
   // Limit or Auction order: round inverted canonical prices strictly in the user's favor.
@@ -417,6 +419,7 @@ export function buildCanonicalOrder({
     side: cs,
     amount: amount.toString(),
     price: pCanon.toString(),
+    ...displayHint,
   };
 }
 

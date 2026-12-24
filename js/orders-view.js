@@ -1,7 +1,8 @@
 // Orders, trades, order history, and balances blotter for the Terminal and Portfolio.
 // Zero innerHTML; clean 1-click Connect Wallet CTA when disconnected.
 import { el, openConnectModal } from '../shared/app.js';
-import { assetMeta, fmtAtoms, usdFor, priceUsd } from '../shared/meta.js';
+import { assetMeta, fmtAtoms, usdFor, priceUsd, isAssetVerified } from '../shared/meta.js';
+import { orientDisplay, effectiveViewPrice } from '../shared/market-book.js';
 import * as P from '../shared/provider.js';
 import { state } from './store.js';
 import { fmtPrice, fmtUsd, fmtMagnitude, buildAssetBadges } from './tickers-panel.js';
@@ -47,6 +48,111 @@ export function openOrderCount(ordersResp, market = null) {
     || (x.market && ((x.market.base === market.base && x.market.quote === market.quote)
       || (x.market.base === market.quote && x.market.quote === market.base)));
   return list.filter((o) => ['placing', 'open', 'filling'].includes(o.state) && inMarket(o)).length;
+}
+
+const isNonNegIntStr = (v) => typeof v === 'string' && /^\d+$/.test(v);
+const isSafePriceText = (v) => typeof v === 'string' && /^(?:~|<)?\d+(?:\.\d+)?$/.test(v);
+
+// Projects a canonical getOrders entry into the active display orientation:
+// uses the page's active `market` when filtering to one pair, otherwise honors
+// a validated wallet-provided `o.display` hint, falling back to `orientDisplay`.
+export function orderDisplayRow(o, { market = null, precFn = prec, tkFn = tk, isVerifiedFn = isAssetVerified } = {}) {
+  const cBase = o.market.base;
+  const cQuote = o.market.quote;
+  const cSide = o.side;
+  const cAmount = BigInt(o.amount || 0);
+  const cFilled = BigInt(o.filled || 0);
+  const cPrice = BigInt(o.price || 0);
+
+  let inverted = false;
+  if (market && market.base === cQuote && market.quote === cBase) {
+    inverted = true;
+  } else if (market && market.base === cBase && market.quote === cQuote) {
+    inverted = false;
+  } else if (o.display && o.display.market && o.display.market.base === cQuote && o.display.market.quote === cBase) {
+    inverted = true;
+  } else if (o.display && o.display.market && o.display.market.base === cBase && o.display.market.quote === cQuote) {
+    inverted = false;
+  } else {
+    const nat = orientDisplay(cBase, cQuote, tkFn, isVerifiedFn);
+    inverted = nat.base === cQuote && nat.quote === cBase;
+  }
+
+  if (!inverted) {
+    const p = Number(cPrice) / Math.pow(10, precFn(cQuote));
+    return {
+      inverted: false,
+      market: { base: cBase, quote: cQuote },
+      side: cSide,
+      amount: cAmount,
+      filled: cFilled,
+      priceText: fmtPrice(p) + ' ' + tkFn(cQuote),
+    };
+  }
+
+  const dBase = cQuote;
+  const dQuote = cBase;
+  const dSide = cSide === 'buy' ? 'sell' : 'buy';
+  const walletDispMatches = !!(
+    o.display
+    && o.display.market
+    && o.display.market.base === dBase
+    && o.display.market.quote === dQuote
+    && o.display.side === dSide
+  );
+
+  let dAmount = 0n;
+  let dFilled = 0n;
+  const holds = isNonNegIntStr(o.holds) ? BigInt(o.holds) : null;
+  if (walletDispMatches && isNonNegIntStr(o.display.amount) && isNonNegIntStr(o.display.filled)) {
+    dAmount = BigInt(o.display.amount);
+    dFilled = BigInt(o.display.filled);
+  } else if (cPrice > 0n) {
+    const baseUnit = 10n ** BigInt(precFn(cBase));
+    dAmount = dSide === 'sell'
+      ? (cAmount * cPrice) / baseUnit
+      : (cAmount * cPrice + baseUnit - 1n) / baseUnit;
+    if (cFilled >= cAmount) {
+      dFilled = dAmount;
+    } else if (dSide === 'buy') {
+      let credited = 0n;
+      if (Array.isArray(o.fills) && o.fills.length > 0) {
+        for (const fl of o.fills) {
+          if (fl && fl.credit != null && /^\d+$/.test(String(fl.credit))) credited += BigInt(fl.credit);
+        }
+      }
+      const f = credited > 0n
+        ? credited
+        : (cFilled > 0n ? (cFilled * cPrice + baseUnit - 1n) / baseUnit : 0n);
+      dFilled = f > dAmount ? dAmount : f;
+    } else {
+      const f = (cFilled * cPrice) / baseUnit;
+      dFilled = f > dAmount ? dAmount : f;
+    }
+  }
+  if (holds != null && holds > 0n && dAmount > 0n && dFilled >= dAmount) {
+    dFilled = dAmount - 1n;
+  }
+
+  let priceStr;
+  if (walletDispMatches && isSafePriceText(o.display.price_text)) {
+    priceStr = o.display.price_text;
+  } else {
+    const viewPrice = effectiveViewPrice(cPrice, true, precFn(cQuote));
+    if (viewPrice != null && Number.isFinite(viewPrice) && viewPrice > 0) {
+      priceStr = viewPrice < 1e-8 ? viewPrice.toPrecision(4) : fmtPrice(viewPrice);
+    } else {
+      priceStr = '—';
+    }
+  }
+  return {
+    inverted: true,
+    market: { base: dBase, quote: dQuote },
+    side: dSide,
+    amount: dAmount,
+    filled: dFilled,
+    priceText: priceStr + ' ' + tkFn(dQuote),
+  };
 }
 
 // Draws the chosen tab ('open' | 'balances' | 'trades' | 'history') into box.
@@ -122,21 +228,22 @@ export function drawOrders(box, note, opts) {
   const m = opts.market;
   const inMarket = (x) => !m || (x.market.base === m.base && x.market.quote === m.quote) || (x.market.base === m.quote && x.market.quote === m.base);
   const name = (mk) => tk(mk.base) + ' / ' + tk(mk.quote);
-  const priceOf = (o) => fmtPrice(Number(o.price) / Math.pow(10, prec(o.market.quote))) + ' ' + tk(o.market.quote);
 
   if (opts.tab === 'open') {
     const live = r.orders.filter((o) => ['placing', 'open', 'filling'].includes(o.state) && inMarket(o)).sort((a, b) => b.at - a.at);
     if (!live.length) { say('No open orders' + (m ? ' in this market.' : '.')); return r; }
     const body = table([['Placed', 'wide'], ['Market'], ['Side'], ['Price', 'r'], ['Amount', 'r'], ['Filled'], ['Cancellable', 'wide'], ['', 'r']]);
     for (const o of live) {
+      const row = orderDisplayRow(o, { market: m });
       const tr = el('tr'); tr.dataset.order = o.order;
       td(tr, when(o.at), 'num faint wide');
-      td(tr, name(o.market));
-      td(tr, o.side === 'buy' ? 'Buy' : 'Sell', o.side === 'buy' ? 'up' : 'down');
-      td(tr, priceOf(o), 'r num');
-      td(tr, fmtMagnitude(o.amount, prec(o.market.base)) + ' ' + tk(o.market.base), 'r num');
+      td(tr, name(row.market));
+      td(tr, row.side === 'buy' ? 'Buy' : 'Sell', row.side === 'buy' ? 'up' : 'down');
+      td(tr, row.priceText, 'r num');
+      td(tr, fmtMagnitude(row.amount, prec(row.market.base)) + ' ' + tk(row.market.base), 'r num');
       const f = td(tr, '');
-      const pct = Number(BigInt(o.filled || 0) * 100n / (BigInt(o.amount || 0) || 1n));
+      const rawPct = row.amount > 0n ? Math.min(100, Number((row.filled * 100n) / row.amount)) : 0;
+      const pct = o.state !== 'filled' && BigInt(o.holds || 0) > 0n && rawPct >= 100 ? 99 : rawPct;
       const bar = el('span', 't-prog'); const i = el('i'); i.style.width = pct + '%'; bar.appendChild(i);
       f.appendChild(bar); f.appendChild(el('span', 'num', o.state === 'placing' ? 'Placing' : pct + '%'));
       td(tr, o.can_take_back ? 'Now' : o.take_back_from_text ? 'From ' + o.take_back_from_text : '', 'faint wide');
@@ -184,13 +291,14 @@ export function drawOrders(box, note, opts) {
   if (!done.length) { say('No completed orders yet' + (m ? ' in this market.' : '.')); return r; }
   const body = table([['Placed', 'wide'], ['Market'], ['Side'], ['Price', 'r'], ['Amount', 'r'], ['Filled', 'r'], ['Status']]);
   for (const o of done) {
+    const row = orderDisplayRow(o, { market: m });
     const tr = el('tr');
     td(tr, when(o.at), 'num faint wide');
-    td(tr, name(o.market));
-    td(tr, o.side === 'buy' ? 'Buy' : 'Sell', o.side === 'buy' ? 'up' : 'down');
-    td(tr, priceOf(o), 'r num');
-    td(tr, fmtMagnitude(o.amount, prec(o.market.base)) + ' ' + tk(o.market.base), 'r num');
-    td(tr, fmtMagnitude(o.filled, prec(o.market.base)), 'r num');
+    td(tr, name(row.market));
+    td(tr, row.side === 'buy' ? 'Buy' : 'Sell', row.side === 'buy' ? 'up' : 'down');
+    td(tr, row.priceText, 'r num');
+    td(tr, fmtMagnitude(row.amount, prec(row.market.base)) + ' ' + tk(row.market.base), 'r num');
+    td(tr, fmtMagnitude(row.filled, prec(row.market.base)), 'r num');
     const st = o.state === 'filled' ? (o.settled ? 'settled' : 'sent') : 'returned';
     const s = td(tr, ''); s.appendChild(el('span', 't-st ' + st, o.state === 'withdrawn' ? 'Cancelled' : STATE_WORDS[st]));
     body.appendChild(tr);
