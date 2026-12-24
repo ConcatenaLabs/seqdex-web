@@ -16,18 +16,20 @@ export function mountMarkets(root, life) {
   titleWrap.appendChild(el('h1', null, 'Markets'));
   stats.appendChild(titleWrap);
 
+  const kpiRow = el('div', 't-stats-kpis');
   const mkStat = (label, id) => {
     const s = el('div', 't-stat');
     s.appendChild(el('span', 't-k', label));
     const v = el('span', 'v', '—');
     v.id = id;
     s.appendChild(v);
-    stats.appendChild(s);
+    kpiRow.appendChild(s);
     return v;
   };
   const stMarkets = mkStat('Active Markets', 'stMarkets');
   const stVolume = mkStat('24h Volume', 'stVolume');
   const stTrades = mkStat('24h Trades', 'stTrades');
+  stats.appendChild(kpiRow);
   card.appendChild(stats);
 
   const tickersHost = el('div');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RANGES, rangeOf, fillCandles, padFlat, priceFormat, barsOf, closesOf, depthSeries, niceStep, sparkSvg, CHART_NOTICE } from '../shared/chart.js';
+import { RANGES, rangeOf, fillCandles, padFlat, priceFormat, barsOf, closesOf, depthSeries, niceStep, sparkPoints, CHART_NOTICE } from '../shared/chart.js';
 
 test("the first three ranges are the wallets' own", () => {
   // sequentia-web-wallet market-view.js RANGES
@@ -57,11 +57,11 @@ test('depth keeps to maxPoints, and an empty book draws nothing', () => {
 });
 
 test('the seven-day line leaves out the time before the first trade', () => {
-  const up = sparkSvg([0, 0, 1, 2, 3]);
-  assert.match(up, /stroke="#3ddc84"/);
-  assert.equal((up.match(/,/g) || []).length, 3);
-  assert.match(sparkSvg([3, 2]), /stroke="#ff6b7a"/);
-  assert.doesNotMatch(sparkSvg([0, 0]), /polyline/);
+  const up = sparkPoints([0, 0, 1, 2, 3]);
+  assert.equal(up.color, '#3ddc84');
+  assert.equal(up.count, 3);
+  assert.equal(sparkPoints([3, 2]).color, '#ff6b7a');
+  assert.equal(sparkPoints([0, 0]), null);
 });
 
 test('the attribution notice links to TradingView', () => {

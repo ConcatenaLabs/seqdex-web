@@ -108,14 +108,13 @@ export function niceStep(x) {
   return 10 * e;
 }
 
-// Seven-day sparkline string (used by tests); suppresses empty/flat series.
-export function sparkSvg(points, { w = 120, h = 30 } = {}) {
+// Pure sparkline polyline coordinates and color (leaves out 0 before first trade).
+export function sparkPoints(points, { w = 96, h = 22 } = {}) {
   const p = (points || []).map(Number).filter((x) => x > 0);
-  if (p.length < 2) return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"></svg>`;
+  if (p.length < 2) return null;
   const lo = Math.min(...p), hi = Math.max(...p);
   const xy = p.map((v, i) => `${(i / (p.length - 1) * w).toFixed(1)},${(h - 2 - (hi > lo ? (v - lo) / (hi - lo) : 0.5) * (h - 4)).toFixed(1)}`).join(' ');
-  const col = p[p.length - 1] >= p[0] ? COLORS.buy : COLORS.sell;
-  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline fill="none" stroke="${col}" stroke-width="1.5" points="${xy}"/></svg>`;
+  return { points: xy, color: p[p.length - 1] >= p[0] ? COLORS.buy : COLORS.sell, count: p.length };
 }
 
 // Pure DOM sparkline element (zero innerHTML).
@@ -126,15 +125,13 @@ export function sparkSvgElement(points, { w = 96, h = 22 } = {}) {
   svg.setAttribute('height', String(h));
   svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
   svg.setAttribute('aria-hidden', 'true');
-  const p = (points || []).map(Number).filter((x) => x > 0);
-  if (p.length < 2) return svg;
-  const lo = Math.min(...p), hi = Math.max(...p);
-  const xy = p.map((v, i) => `${(i / (p.length - 1) * w).toFixed(1)},${(h - 2 - (hi > lo ? (v - lo) / (hi - lo) : 0.5) * (h - 4)).toFixed(1)}`).join(' ');
+  const data = sparkPoints(points, { w, h });
+  if (!data) return svg;
   const poly = document.createElementNS(SVG_NS, 'polyline');
   poly.setAttribute('fill', 'none');
-  poly.setAttribute('stroke', p[p.length - 1] >= p[0] ? COLORS.buy : COLORS.sell);
+  poly.setAttribute('stroke', data.color);
   poly.setAttribute('stroke-width', '1.5');
-  poly.setAttribute('points', xy);
+  poly.setAttribute('points', data.points);
   svg.appendChild(poly);
   return svg;
 }

@@ -86,11 +86,28 @@ export function buildAssetBadges(baseHex, quoteHex = null, { compact = false } =
   return wrap;
 }
 
-function loadFavourites() {
+export function loadFavourites() {
   try { return new Set(JSON.parse(localStorage.getItem(FAV_KEY) || '[]')); } catch { return new Set(); }
 }
-function saveFavourites(s) {
+export function saveFavourites(s) {
   try { localStorage.setItem(FAV_KEY, JSON.stringify([...s])); } catch { /* ignore */ }
+}
+export function isFavouritePair(base, quote, favs = loadFavourites()) {
+  const key = canonicalPairKey(base, quote, tk, isAssetVerified);
+  return favs.has(key) || favs.has(base + '/' + quote) || favs.has(quote + '/' + base);
+}
+export function toggleFavouritePair(base, quote) {
+  const favs = loadFavourites();
+  const key = canonicalPairKey(base, quote, tk, isAssetVerified);
+  if (isFavouritePair(base, quote, favs)) {
+    favs.delete(key);
+    favs.delete(base + '/' + quote);
+    favs.delete(quote + '/' + base);
+  } else {
+    favs.add(key);
+  }
+  saveFavourites(favs);
+  return favs.has(key);
 }
 
 let cachedTickers = null;
@@ -343,15 +360,21 @@ export function mountTickers(host, opts = {}) {
     };
     const pairLine = el('div', 't-pair-line');
     const baseSpan = el('span', 't-base');
+    const slashSpan = el('span', 't-slash', '/');
     const quoteSpan = el('span', 't-quote');
     const badgeSlot = el('span', 't-badge-slot');
     pairLine.appendChild(baseSpan);
+    pairLine.appendChild(slashSpan);
     pairLine.appendChild(quoteSpan);
     pairLine.appendChild(badgeSlot);
     link.appendChild(pairLine);
-    let subLine = null;
+    let subLine = null, subName = null, subDom = null;
     if (!compact) {
       subLine = el('div', 't-pair-sub');
+      subName = el('span', 't-sub-name');
+      subDom = el('span', 't-sub-dom');
+      subLine.appendChild(subName);
+      subLine.appendChild(subDom);
       link.appendChild(subLine);
     }
     tdName.appendChild(link);
@@ -361,6 +384,8 @@ export function mountTickers(host, opts = {}) {
     refs.quoteSpan = quoteSpan;
     refs.badgeSlot = badgeSlot;
     refs.subLine = subLine;
+    refs.subName = subName;
+    refs.subDom = subDom;
 
     // Last Price + $USD sub-value
     const tdLast = el('td', 'r');
@@ -426,7 +451,7 @@ export function mountTickers(host, opts = {}) {
     if (refs.link.getAttribute('href') !== href) refs.link.href = href;
 
     refs.baseSpan.textContent = tk(r.base);
-    refs.quoteSpan.textContent = ' / ' + tk(r.quote);
+    refs.quoteSpan.textContent = tk(r.quote);
 
     const badgeKey = (r.verified ? '1' : '0') + (r.supervised ? '1' : '0') + (r.baseDomain || '');
     if (refs.badgeKey !== badgeKey) {
@@ -435,10 +460,8 @@ export function mountTickers(host, opts = {}) {
       refs.badgeSlot.appendChild(buildAssetBadges(r.base, r.quote, { compact }));
     }
     if (refs.subLine) {
-      const subParts = [];
-      if (r.baseName) subParts.push(r.baseName);
-      if (r.baseDomain && r.verified) subParts.push(r.baseDomain);
-      refs.subLine.textContent = subParts.join(' · ');
+      refs.subName.textContent = r.baseName || '';
+      refs.subDom.textContent = (r.baseDomain && r.verified) ? (r.baseName ? ' · ' + r.baseDomain : r.baseDomain) : '';
     }
 
     // Last price
@@ -496,6 +519,7 @@ export function mountTickers(host, opts = {}) {
   }
 
   function draw() {
+    favs = loadFavourites();
     const heldSet = opts.held ? opts.held() : null;
     const { rows, hiddenCount } = canonicalMarkets(tickers, {
       quote: quoteFilter || ANY,
@@ -503,7 +527,7 @@ export function mountTickers(host, opts = {}) {
       only,
       favs,
       held: heldSet,
-      showInactive: compact ? true : showInactive,
+      showInactive,
       sortBy,
       sortDir,
       meta: assetMeta,

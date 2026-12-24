@@ -22,6 +22,7 @@ function show() {
   // An old link to a pair on the markets page opens the pair's view.
   if (pageOf(u) === 'index.html' && u.searchParams.has('pair')) history.replaceState(null, '', base + 'market.html' + u.search);
   const page = pageOf(new URL(location.href)) || 'index.html';
+  document.body.classList.toggle('wide-term', page === 'market.html');
   if (current && current.page === page) { if (current.view && current.view.onUrl) current.view.onUrl(); return; }
   if (current) current.life.end();
   root.textContent = '';

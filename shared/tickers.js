@@ -2,19 +2,25 @@
 // Every market renders once in human display orientation (`orientDisplay`:
 // USDX > EURX > bridged fiat > BTC > SEQ/tSEQ > other assets), so Bitcoin
 // always displays as `BTC / USDX` (~$47,570) rather than `USDX / BTC`.
-// Reversing a pair happens only via the terminal's flip control.
 
 import { quoteRank, orientDisplay, displayQuoteRank } from './market-book.js';
 
 export const ANY = 'ANY';
 
+const verifiedOf = (meta) => (h) => {
+  if (h === 'BTC') return true;
+  const m = meta(h);
+  return !m || m.verified !== false;
+};
+
 // A market's last 24 hours of volume in the reference currency, valued in the
-// pair's unit of account (wire quoteRank: BTC, then fiat stablecoins), else in
-// the other side; null when neither is priced. Read either way round, one figure.
+// pair's unit of account (wire quoteRank: BTC, then verified fiat stablecoins),
+// else in the other side; null when neither is priced.
 export function volumeOf(t, meta, refPrice, tickerOf = (h) => h) {
   const prec = (h) => (h === 'BTC' ? 8 : (meta(h).precision ?? 8));
+  const isVer = verifiedOf(meta);
   const sides = [[t.quote, t.quote_volume_24h], [t.base, t.volume_24h]];
-  if (quoteRank(t.base, tickerOf) > quoteRank(t.quote, tickerOf)) sides.reverse();
+  if (quoteRank(t.base, tickerOf, isVer) > quoteRank(t.quote, tickerOf, isVer)) sides.reverse();
   for (const [h, v] of sides) {
     const p = refPrice(h);
     if (v != null && p > 0) return Number(v) / 10 ** prec(h) * p;
@@ -23,14 +29,15 @@ export function volumeOf(t, meta, refPrice, tickerOf = (h) => h) {
 }
 
 // Canonical unordered pair key so favourites and deduplication stay direction-independent.
-export function canonicalPairKey(a, b, tickerOf = (h) => h) {
-  const d = orientDisplay(a, b, tickerOf);
+export function canonicalPairKey(a, b, tickerOf = (h) => h, isVerified = null) {
+  const d = orientDisplay(a, b, tickerOf, isVerified);
   return d.base + '/' + d.quote;
 }
 
 // One market of /v1/tickers as its single canonical human-display row.
 export function rowOfTicker(t, meta, refPrice, tickerOf = (h) => h) {
-  const disp = orientDisplay(t.base, t.quote, tickerOf);
+  const isVer = verifiedOf(meta);
+  const disp = orientDisplay(t.base, t.quote, tickerOf, isVer);
   const inverted = disp.base !== t.base;
   const rawBp = t.base === 'BTC' ? 8 : (meta(t.base).precision ?? 8);
   const rawQp = t.quote === 'BTC' ? 8 : (meta(t.quote).precision ?? 8);
@@ -50,13 +57,20 @@ export function rowOfTicker(t, meta, refPrice, tickerOf = (h) => h) {
   const low = inverted ? inv(rawHi) : rawLo;
   const bestAsk = inverted ? inv(rawBid) : rawAsk;
   const bestBid = inverted ? inv(rawAsk) : rawBid;
-  const change = rawCh == null ? null : (inverted ? (100 / (1 + rawCh / 100) - 100) : rawCh);
+  // Guard -100% change inversion against division by zero / Infinity.
+  let change = null;
+  if (rawCh != null) {
+    if (!inverted) change = rawCh;
+    else {
+      const denom = 1 + rawCh / 100;
+      change = denom > 1e-9 ? (100 / denom - 100) : null;
+    }
+  }
   const trades = Number(t.trades_24h || 0);
   const vol = volumeOf(t, meta, refPrice, tickerOf);
   const active = trades > 0 || (vol != null && vol > 0);
 
   let spark = inverted ? rawSpark.map((p) => inv(p) || 0) : rawSpark;
-  // Suppress flat / dead sparklines on zero-volume pairs.
   if (!active || spark.filter((x) => x > 0).length < 2) spark = [];
 
   let spread = null, spreadPct = null;
@@ -112,19 +126,24 @@ export function quoteChipsOf(tickers, tickerOf = (h) => h, meta = () => ({}), re
     const r = rowOfTicker(t, meta, refPrice, tickerOf);
     if (seen.has(r.market)) continue;
     seen.add(r.market);
-    const cur = byQuote.get(r.quote) || { id: r.quote, label: String(tickerOf(r.quote) || r.quote), count: 0, activeCount: 0 };
+    const cur = byQuote.get(r.quote) || { id: r.quote, label: String(tickerOf(r.quote) || r.quote), count: 0, activeCount: 0, verified: r.quote === 'BTC' || (meta(r.quote) || {}).verified !== false };
     cur.count += 1;
     if (r.active && r.verified) cur.activeCount += 1;
     byQuote.set(r.quote, cur);
   }
   const chips = [];
-  const added = new Set();
+  const addedIds = new Set();
+  const addedLabels = new Set();
   for (const want of CHIP_PRIORITY) {
-    for (const [id, info] of byQuote.entries()) {
-      if (!added.has(id) && info.label.toUpperCase() === want) {
-        chips.push(info);
-        added.add(id);
-      }
+    // Prefer verified quote assets and deduplicate by normalized chip key.
+    const matching = [...byQuote.entries()]
+      .filter(([id, info]) => !addedIds.has(id) && info.label.toUpperCase() === want && info.verified)
+      .sort((a, b) => b[1].activeCount - a[1].activeCount);
+    if (matching.length && !addedLabels.has(want)) {
+      const [id, info] = matching[0];
+      chips.push(info);
+      addedIds.add(id);
+      addedLabels.add(want);
     }
   }
   chips.push({ id: ANY, label: 'All', count: seen.size, activeCount: [...byQuote.values()].reduce((s, x) => s + x.activeCount, 0) });
@@ -137,7 +156,6 @@ export function defaultQuoteOf(tickers, tickerOf = (h) => h, meta = () => ({}), 
   return usdx ? usdx.id : ANY;
 }
 
-// Filters, deduplicates, and sorts the canonical single-row Markets list.
 export function canonicalMarkets(tickers, {
   quote = ANY,
   search = '',
@@ -151,6 +169,7 @@ export function canonicalMarkets(tickers, {
   refPrice = () => null,
   tickerOf = (h) => h,
 } = {}) {
+  const isVer = verifiedOf(meta);
   const dedup = new Map();
   for (const t of tickers || []) {
     const r = rowOfTicker(t, meta, refPrice, tickerOf);
@@ -183,7 +202,6 @@ export function canonicalMarkets(tickers, {
     if (only === 'fav' && !isFav(r)) continue;
     if (only === 'held' && held && !held.has(r.base) && !held.has(r.quote)) continue;
     if (!matchesSearch(r)) continue;
-    // Hide 0-volume dead pairs and unverified hex tokens by default when not searching.
     const hiddenByDefault = !r.active || !r.verified;
     if (hiddenByDefault && !showInactive && !q && only !== 'fav') {
       hiddenCount += 1;
@@ -209,9 +227,8 @@ export function canonicalMarkets(tickers, {
     else if (sortBy === 'spread') d = numCmp(a.spreadPct, b.spreadPct);
     else d = numCmp(a.volume, b.volume);
     if (d !== 0) return d;
-    // Tie-breakers: BTC first, higher quote rank, then alphabetical.
     if ((a.base === 'BTC') !== (b.base === 'BTC')) return a.base === 'BTC' ? -1 : 1;
-    const qr = displayQuoteRank(b.quote, tickerOf) - displayQuoteRank(a.quote, tickerOf);
+    const qr = displayQuoteRank(b.quote, tickerOf, isVer) - displayQuoteRank(a.quote, tickerOf, isVer);
     if (qr !== 0) return qr;
     return String(tickerOf(a.base)).localeCompare(String(tickerOf(b.base)));
   });
@@ -224,15 +241,13 @@ export function canonicalMarkets(tickers, {
   };
 }
 
-// Finds the deepest liquid market containing `assetHex` (for Portfolio Trade routing).
-// Prefers highest 24h USD volume, then active verified quote priority (USDX > EURX > BTC > SEQ),
-// never blindly hardcoding X/BTC.
 export function deepestMarketFor(assetHex, tickers, {
   meta = () => ({ precision: 8 }),
   refPrice = () => null,
   tickerOf = (h) => h,
   fallbackQuote = null,
 } = {}) {
+  const isVer = verifiedOf(meta);
   const candidates = [];
   for (const t of tickers || []) {
     if (t.base !== assetHex && t.quote !== assetHex) continue;
@@ -247,12 +262,12 @@ export function deepestMarketFor(assetHex, tickers, {
       if (td !== 0) return td;
       const aOther = a.base === assetHex ? a.quote : a.base;
       const bOther = b.base === assetHex ? b.quote : b.base;
-      return displayQuoteRank(bOther, tickerOf) - displayQuoteRank(aOther, tickerOf);
+      return displayQuoteRank(bOther, tickerOf, isVer) - displayQuoteRank(aOther, tickerOf, isVer);
     });
     return { base: candidates[0].base, quote: candidates[0].quote };
   }
   if (fallbackQuote && fallbackQuote !== assetHex) {
-    return orientDisplay(assetHex, fallbackQuote, tickerOf);
+    return orientDisplay(assetHex, fallbackQuote, tickerOf, isVer);
   }
   return null;
 }

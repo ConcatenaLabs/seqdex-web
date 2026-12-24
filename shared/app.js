@@ -82,13 +82,16 @@ export function developerView(mode) {
   return o ? o === 'developer' : mode === 'developer';
 }
 
-// Canonical 4-link ecosystem topbar (keeps /dex/ off public navbars).
-const ECOSYSTEM_NAV = [
-  ['/wallet/', 'Wallet', 'sequentia-web-wallet'],
-  ['/pools/', 'Pools', null],
-  ['/explorer/', 'Explorer', null],
-  ['/faucet', 'Faucet', null],
-];
+// Canonical ecosystem topbar (keeps /dex/ off public navbars; omits Faucet on mainnet).
+export function ecosystemNavFor(net = NET) {
+  const items = [
+    ['/wallet/', 'Wallet', 'sequentia-web-wallet'],
+    ['/pools/', 'Pools', null],
+    [net.explorerUrl || '/explorer/', 'Explorer', null],
+  ];
+  if (net.faucetUrl) items.push([net.faucetUrl, 'Faucet', null]);
+  return items;
+}
 
 function buildEcosystemTopbar() {
   const header = el('header', 'seq-topbar');
@@ -108,7 +111,7 @@ function buildEcosystemTopbar() {
 
   const ecoNav = el('nav', 'seq-topbar-nav');
   ecoNav.setAttribute('aria-label', 'Sequentia ecosystem');
-  for (const [href, label, target] of ECOSYSTEM_NAV) {
+  for (const [href, label, target] of ecosystemNavFor(NET)) {
     const a = el('a', 'seq-topbar-link', label);
     a.href = href;
     if (target) a.target = target;
@@ -219,22 +222,32 @@ export async function initChrome(active) {
   // ---- 1-click Connect Wallet Modal ----
   let modal = null;
   let cancelPending = null;
+  let previouslyFocused = null;
 
   function closeModal() {
     if (cancelPending) { cancelPending(); cancelPending = null; }
     if (modal) { modal.remove(); modal = null; }
     document.removeEventListener('keydown', onEsc);
+    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+      try { previouslyFocused.focus(); } catch {}
+    }
+    previouslyFocused = null;
   }
   function onEsc(e) { if (e.key === 'Escape') closeModal(); }
 
   async function showConnectModal({ switchMode = false } = {}) {
-    closeModal();
+    const restoreTarget = modal ? previouslyFocused : document.activeElement;
+    if (cancelPending) { cancelPending(); cancelPending = null; }
+    if (modal) { modal.remove(); modal = null; }
+    document.removeEventListener('keydown', onEsc);
+    previouslyFocused = restoreTarget;
     const backdrop = el('div', 'cm-backdrop');
     backdrop.id = 'connectModal';
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-label', 'Connect Wallet');
     const dialog = el('div', 'cm-dialog');
+    dialog.tabIndex = -1;
     const head = el('div', 'cm-head');
     const title = el('h2', null, P.account() && !switchMode ? 'Connected Wallet' : 'Connect Wallet');
     const closeBtn = el('button', 'cm-close', '✕');
@@ -255,6 +268,12 @@ export async function initChrome(active) {
     document.body.appendChild(backdrop);
     document.addEventListener('keydown', onEsc);
     modal = backdrop;
+    // Move initial keyboard focus into the dialog
+    const focusFirst = () => {
+      const target = dialog.querySelector('button.cm-opt, button.cm-primary, button:not(.cm-close)') || closeBtn;
+      try { target.focus(); } catch {}
+    };
+    setTimeout(focusFirst, 0);
 
     const showErr = (msg) => { errLine.textContent = msg || ''; errLine.hidden = !msg; };
 

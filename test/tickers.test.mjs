@@ -132,3 +132,22 @@ test('deepestMarketFor routes Portfolio Trade buttons to highest-volume liquid m
   const X = '99'.repeat(32);
   assert.deepEqual(deepestMarketFor(X, list, { meta, refPrice, tickerOf, fallbackQuote: U }), { base: X, quote: U });
 });
+
+test('inverted -100% change does not produce Infinity and unverified USDX squatter gets no quote rank or duplicate chip', () => {
+  const SPOOF = '55'.repeat(32);
+  const t2 = (h) => (h === SPOOF ? 'USDX' : tickerOf(h));
+  const m2 = (h) => (h === SPOOF ? { precision: 8, name: 'Spoof USDX', domain: 'evil.test', verified: false } : meta(h));
+  const crash = { ...usdxBtcWire, change_pct_24h: -100 };
+  const row = rowOfTicker(crash, m2, refPrice, t2);
+  assert.equal(row.change, null);
+
+  // Unverified USDX against BTC: BTC stays quote (GOLD/BTC style), NEVER BTC/spoof-USDX!
+  const spoofMkt = { base: SPOOF, quote: 'BTC', last: 0.00002, trades_24h: 1, volume_24h: 100e8, quote_volume_24h: 2000 };
+  const spoofRow = rowOfTicker(spoofMkt, m2, refPrice, t2);
+  assert.equal(spoofRow.base, SPOOF);
+  assert.equal(spoofRow.quote, 'BTC');
+
+  // quoteChipsOf deduplicates verified USDX and omits unverified duplicates
+  const chips = quoteChipsOf([usdxBtcWire, gu, spoofMkt], t2, m2, refPrice);
+  assert.equal(chips.filter((c) => c.label === 'USDX').length, 1);
+});

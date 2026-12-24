@@ -7,7 +7,7 @@
 <title>LNDEX · SeqDEX</title>
 <link rel="stylesheet" href="shared/tokens.css">
 </head>
-<body class="surface-ln">
+<body class="surface-ln" data-room="ln">
 <div class="wrap">
   <header class="topbar"></header>
 
@@ -43,12 +43,6 @@
     </div>
   </div>
 </div>
-<script type="module">
-  import { initChrome, footer } from './shared/app.js';
-  import { runTradePage } from './js/trade-page.js';
-  await initChrome('lndex.html');
-  footer();
-  await runTradePage({ mount: 'ln', lnOnly: true, wantChannels: true, fill: 'ln' });
-</script>
+<script type="module" src="js/trade-room-boot.js"></script>
 </body>
 </html>

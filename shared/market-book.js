@@ -13,21 +13,21 @@ import { poolRowOf } from './pool-room.js';
 
 const big = (v) => BigInt(v ?? 0);
 
-// Wire / relay orientation: BTC first, then fiat stablecoins, then id sort.
+// Wire / relay orientation: BTC first, then verified fiat stablecoins, then id sort.
 export const QUOTE_RANK = Object.freeze({ USDX: 900, EURX: 890, 'EURC.E': 885, FEEUSD: 880, USDT: 870, USDC: 865, 'USDC.E': 864, USD: 860 });
-export function quoteRank(h, tickerOf = (x) => x) {
+export function quoteRank(h, tickerOf = (x) => x, isVerified = null) {
   if (h === 'BTC') return 1000;
+  if (isVerified && !isVerified(h)) return 400;
   return QUOTE_RANK[String(tickerOf(h) || '').toUpperCase()] || 400;
 }
-export function orient(a, b, tickerOf = (h) => h) {
-  const ra = quoteRank(a, tickerOf), rb = quoteRank(b, tickerOf);
+export function orient(a, b, tickerOf = (h) => h, isVerified = null) {
+  const ra = quoteRank(a, tickerOf, isVerified), rb = quoteRank(b, tickerOf, isVerified);
   if (ra !== rb) return ra > rb ? { base: b, quote: a } : { base: a, quote: b };
   return String(a) < String(b) ? { base: a, quote: b } : { base: b, quote: a };
 }
 export const orientWire = orient;
 
 // Human display orientation: USDX > EURX > bridged fiat > BTC > SEQ/tSEQ > other assets.
-// Ensures Bitcoin displays as `BTC / USDX` ($47,570), never `USDX / BTC` or `BTC / GOLD`.
 export const DISPLAY_QUOTE_RANK = Object.freeze({
   USDX: 1000,
   EURX: 950,
@@ -42,19 +42,19 @@ export const DISPLAY_QUOTE_RANK = Object.freeze({
   SEQ: 700,
   TSEQ: 700,
 });
-export function displayQuoteRank(h, tickerOf = (x) => x) {
+export function displayQuoteRank(h, tickerOf = (x) => x, isVerified = null) {
   if (h === 'BTC') return DISPLAY_QUOTE_RANK.BTC;
+  if (isVerified && !isVerified(h)) return 400;
   return DISPLAY_QUOTE_RANK[String(tickerOf(h) || '').toUpperCase()] || 400;
 }
-export function orientDisplay(a, b, tickerOf = (h) => h) {
-  const ra = displayQuoteRank(a, tickerOf), rb = displayQuoteRank(b, tickerOf);
+export function orientDisplay(a, b, tickerOf = (h) => h, isVerified = null) {
+  const ra = displayQuoteRank(a, tickerOf, isVerified), rb = displayQuoteRank(b, tickerOf, isVerified);
   if (ra !== rb) return ra > rb ? { base: b, quote: a } : { base: a, quote: b };
   const ta = String(tickerOf(a) || a).toUpperCase(), tb = String(tickerOf(b) || b).toUpperCase();
   if (ta !== tb) return ta < tb ? { base: a, quote: b } : { base: b, quote: a };
   return String(a) < String(b) ? { base: a, quote: b } : { base: b, quote: a };
 }
 
-// What each covenant order of a pair still holds, from the relay's fill records.
 export function remaindersOf(fills) {
   const m = new Map();
   for (const f of fills || []) {
@@ -64,9 +64,10 @@ export function remaindersOf(fills) {
   return m;
 }
 
-// One order as a row of the merged book, or null when it is not one the default view
-// takes. `price` is quote units per base unit; `size` base atoms; `total` quote atoms.
+// One order as a row of the merged book, or null when invalid (price <= 0, size <= 0,
+// total <= 0) or not in the default view.
 export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Map(), pools = false, nowSec = Math.floor(Date.now() / 1000) }) {
+  if (!o) return null;
   if (Number(o.expires_at_unix || 0) > 0 && Number(o.expires_at_unix) <= nowSec) return null;
   const scale = Math.pow(10, basePrec - quotePrec);
   if (quote === 'BTC') {
@@ -75,13 +76,18 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
     if (d !== 2 && d !== 3) return null;
     if (o.pair && (o.pair.base_asset !== base || o.pair.quote_asset !== quote)) return null;
     const size = big(o.base_amount);
-    if (size <= 0n) return null;
     const bid = o.trade_dir === 'TRADE_DIR_BUY';
     const total = big(bid ? o.offer_amount : o.want_amount);
-    return { side: bid ? 'bid' : 'ask', size, total, price: (Number(total) / Number(size)) * scale, id: o.offer_id };
+    if (size <= 0n || total <= 0n) return null;
+    const price = (Number(total) / Number(size)) * scale;
+    if (!(price > 0) || !Number.isFinite(price)) return null;
+    return { side: bid ? 'bid' : 'ask', size, total, price, id: o.offer_id };
   }
   if (o.pool) {
-    return pools ? poolRowOf(o, { base, quote, basePrec, quotePrec }) : null;
+    if (!pools) return null;
+    const pr = poolRowOf(o, { base, quote, basePrec, quotePrec });
+    if (!pr || pr.size <= 0n || pr.total <= 0n || !(pr.price > 0) || !Number.isFinite(pr.price)) return null;
+    return pr;
   }
   const ct = o.covenant || o.resting_leaf;
   if (!ct) return null;
@@ -98,17 +104,19 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
   const sells = String(o.offer_asset || '').toLowerCase(), wants = String(o.want_asset || '').toLowerCase();
   if (sells === base && wants === quote) {
     const total = (locked * num + den - 1n) / den;
-    return { side: 'ask', size: locked, total, price: (Number(num) / Number(den)) * scale, id: o.offer_id };
+    const price = (Number(num) / Number(den)) * scale;
+    if (total <= 0n || !(price > 0) || !Number.isFinite(price)) return null;
+    return { side: 'ask', size: locked, total, price, id: o.offer_id };
   }
   if (sells === quote && wants === base) {
     const size = (locked * num + den - 1n) / den;
-    return { side: 'bid', size, total: locked, price: (Number(den) / Number(num)) * scale, id: o.offer_id };
+    const price = (Number(den) / Number(num)) * scale;
+    if (size <= 0n || !(price > 0) || !Number.isFinite(price)) return null;
+    return { side: 'bid', size, total: locked, price, id: o.offer_id };
   }
   return null;
 }
 
-// The merged book: asks cheapest first, bids dearest first, orders at one price
-// grouped into one level, each level with its running depth (base atoms).
 export function mergeBook(offers, opts) {
   const rows = (offers || []).map((o) => rowOf(o, opts)).filter(Boolean);
   const level = (side, cmp) => {
@@ -145,7 +153,7 @@ export function amountAtoms(str, basePrec) {
   const [i, f = ''] = str.split('.');
   if (f.length > basePrec) throw new Error('the amount takes at most ' + basePrec + ' decimals');
   const v = BigInt(i) * 10n ** BigInt(basePrec) + BigInt((f + '0'.repeat(basePrec)).slice(0, basePrec) || '0');
-  if (v <= 0n) throw new Error('enter a amount above zero'.replace('a amount', 'an amount'));
+  if (v <= 0n) throw new Error('enter an amount above zero');
   return v;
 }
 
@@ -158,9 +166,33 @@ export function minFillAtoms(typedAtoms, inverted, priceAtomsVal, canonBasePrec)
   return (a * unit + p - 1n) / p;
 }
 
-// Walks book levels from the best for a market order of `amount` base atoms.
+// Converts a view-oriented limit price (in view.quote atoms per whole view.base) to
+// canonical ticks when inv === true, rounding STRICTLY IN THE USER'S FAVOR using exact BigInt:
+//  - View Buy (canonical Sell): round canonical price UP (ceil) so 1 / p_canon <= limit_view
+//  - View Sell (canonical Buy): round canonical price DOWN (floor) so 1 / p_canon >= limit_view
+// Throws if canonical price would truncate to <= 0.
+export function invertPriceToCanon(viewPriceAtoms, viewSide, viewQuotePrec, canonQuotePrec) {
+  const den = big(viewPriceAtoms);
+  if (den <= 0n) throw new Error('enter a price above zero');
+  const num = (10n ** BigInt(viewQuotePrec)) * (10n ** BigInt(canonQuotePrec));
+  const canonAtoms = viewSide === 'buy' ? (num + den - 1n) / den : num / den;
+  if (canonAtoms <= 0n) throw new Error('price is outside the market tick precision');
+  return canonAtoms;
+}
+
+export function effectiveViewPrice(canonPriceAtoms, inv, canonQuotePrec) {
+  const p = Number(big(canonPriceAtoms));
+  if (!(p > 0)) return null;
+  const scale = Math.pow(10, canonQuotePrec);
+  return inv ? scale / p : p / scale;
+}
+
+function validLevel(l) {
+  return !!(l && l.price > 0 && Number.isFinite(l.price) && big(l.size) > 0n && big(l.total) > 0n);
+}
+
 export function estimate(book, side, amount) {
-  const levels = side === 'buy' ? (book.asks || []) : (book.bids || []);
+  const levels = (side === 'buy' ? (book.asks || []) : (book.bids || [])).filter(validLevel);
   let left = big(amount), base = 0n, quote = 0n;
   for (const l of levels) {
     if (left <= 0n) break;
@@ -172,16 +204,19 @@ export function estimate(book, side, amount) {
   return { base, quote, short: left > 0n };
 }
 
-// View-oriented limit-order preview: always computes strictly in `view`
-// orientation (base/quote/side as shown on screen), eliminating inverted-pair bugs.
-export function estimateLimitOrder(viewBook, side, amountBaseAtoms, limitPriceAtoms, basePrec, quotePrec) {
+// View-oriented limit-order preview computed from the ACTUAL signed canonical price
+// (so inverted pairs like BTC / USDX preview exact post-rounding amounts).
+export function estimateLimitOrder(viewBook, side, amountBaseAtoms, limitPriceAtoms, basePrec, quotePrec, opts = {}) {
   const amt = big(amountBaseAtoms);
   const pAtoms = big(limitPriceAtoms);
+  const inv = !!opts.inv;
+  const canonQuotePrec = opts.canonQuotePrec ?? basePrec;
   if (amt <= 0n || pAtoms <= 0n) {
-    return { fillsNowBase: 0n, fillsNowQuote: 0n, restsBase: 0n, totalQuote: 0n, avgFillPrice: null };
+    return { canonPriceAtoms: null, effectivePrice: null, fillsNowBase: 0n, fillsNowQuote: 0n, restsBase: 0n, totalQuote: 0n, avgFillPrice: null };
   }
-  const lp = Number(pAtoms) / Math.pow(10, quotePrec);
-  const rawLevels = viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : [];
+  const canonPriceAtoms = inv ? invertPriceToCanon(pAtoms, side, quotePrec, canonQuotePrec) : pAtoms;
+  const lp = inv ? effectiveViewPrice(canonPriceAtoms, true, canonQuotePrec) : (Number(pAtoms) / Math.pow(10, quotePrec));
+  const rawLevels = (viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : []).filter(validLevel);
   const matching = side === 'buy'
     ? rawLevels.filter((l) => l.price <= lp * (1 + 1e-9))
     : rawLevels.filter((l) => l.price >= lp * (1 - 1e-9));
@@ -189,23 +224,32 @@ export function estimateLimitOrder(viewBook, side, amountBaseAtoms, limitPriceAt
   const fillsNowBase = r.base;
   const fillsNowQuote = r.quote;
   const restsBase = amt > fillsNowBase ? amt - fillsNowBase : 0n;
-  const oneBase = 10n ** BigInt(basePrec);
-  const totalQuote = (amt * pAtoms) / oneBase;
+  let totalQuote;
+  if (inv) {
+    const qScale = 10n ** BigInt(quotePrec);
+    // Buy pays ceil(amt * 10^quotePrec / canonPriceAtoms); Sell receives floor(...)
+    totalQuote = side === 'buy'
+      ? (amt * qScale + canonPriceAtoms - 1n) / canonPriceAtoms
+      : (amt * qScale) / canonPriceAtoms;
+  } else {
+    const oneBase = 10n ** BigInt(basePrec);
+    totalQuote = (amt * pAtoms) / oneBase;
+  }
   const avgFillPrice = fillsNowBase > 0n
     ? (Number(fillsNowQuote) / Math.pow(10, quotePrec)) / (Number(fillsNowBase) / Math.pow(10, basePrec))
     : null;
-  return { fillsNowBase, fillsNowQuote, restsBase, totalQuote, avgFillPrice };
+  return { canonPriceAtoms, effectivePrice: lp, fillsNowBase, fillsNowQuote, restsBase, totalQuote, avgFillPrice };
 }
 
 // View-oriented market-order impact & worst-price preview.
-// `refPriceInQuote` is optional external reference price (base priced in quote) from `/prices`.
+// Filters out malformed price <= 0 or size <= 0 levels BEFORE reading bestPrice.
 export function estimateMarketImpact(viewBook, side, amountBaseAtoms, basePrec, quotePrec, refPriceInQuote = null) {
-  const levels = viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : [];
+  const raw = viewBook ? (side === 'buy' ? (viewBook.asks || []) : (viewBook.bids || [])) : [];
+  const levels = raw.filter(validLevel);
   let left = big(amountBaseAtoms), base = 0n, quote = 0n, worstPrice = null;
   const bestPrice = levels.length ? levels[0].price : null;
   for (const l of levels) {
     if (left <= 0n) break;
-    if (l.size <= 0n) continue;
     const take = left < l.size ? left : l.size;
     base += take;
     quote += (l.total * take) / l.size;
@@ -217,10 +261,10 @@ export function estimateMarketImpact(viewBook, side, amountBaseAtoms, basePrec, 
     : null;
   let impactPct = null;
   if (avgPrice != null && bestPrice != null && bestPrice > 0) {
-    const raw = side === 'buy'
+    const rawImp = side === 'buy'
       ? ((avgPrice - bestPrice) / bestPrice) * 100
       : ((bestPrice - avgPrice) / bestPrice) * 100;
-    impactPct = Math.max(0, raw);
+    impactPct = Math.max(0, rawImp);
   }
   let refDeviationPct = null;
   if (avgPrice != null && refPriceInQuote != null && refPriceInQuote > 0) {
@@ -230,24 +274,99 @@ export function estimateMarketImpact(viewBook, side, amountBaseAtoms, basePrec, 
   }
   const worstDelta = Math.max(impactPct || 0, refDeviationPct || 0);
   const severity = worstDelta >= 5 ? 'high' : worstDelta >= 1 ? 'warn' : 'ok';
-  return { base, quote, short: left > 0n, bestPrice, avgPrice, worstPrice, impactPct, refDeviationPct, severity };
+  return { base, quote, short: left > 0n, bestPrice, avgPrice, worstPrice, impactPct, refDeviationPct, worstDelta, severity };
 }
 
-// Slippage-capped limit price (quote atoms per whole base unit) from best price.
 export function limitPriceForSlippage(bestPrice, side, maxSlippagePct, quotePrec) {
-  if (!(bestPrice > 0) || !(maxSlippagePct > 0)) return null;
+  if (!(bestPrice > 0) || !Number.isFinite(bestPrice) || !(maxSlippagePct > 0)) return null;
   const factor = side === 'buy' ? (1 + maxSlippagePct / 100) : Math.max(1e-9, 1 - maxSlippagePct / 100);
   const target = bestPrice * factor;
   const str = target.toFixed(quotePrec);
   return priceAtoms(str, quotePrec);
 }
 
-// The book read the other way round: the quote becomes the base.
+// Fail-closed canonical order parameter builder (shared by submit() and unit tests).
+export function buildCanonicalOrder({
+  type, side, inv, canon,
+  baseAtoms, quoteAtoms, viewPriceAtoms = null,
+  viewBasePrec, viewQuotePrec, canonBasePrec, canonQuotePrec,
+  book, bookLoaded = true, bookError = null,
+  slippageCap = 1, supportsNoRest = false,
+  highImpactConfirmed = false, confirmedImpactPct = null,
+  refPriceInQuote = null,
+}) {
+  const cs = inv ? (side === 'buy' ? 'sell' : 'buy') : side;
+  const bAmt = baseAtoms != null ? big(baseAtoms) : 0n;
+  const qAmt = quoteAtoms != null ? big(quoteAtoms) : 0n;
+
+  if (type === 'market') {
+    if (bookError || !bookLoaded || !book) {
+      throw new Error('Order book unavailable — retry before submitting');
+    }
+    const levels = (side === 'buy' ? (book.asks || []) : (book.bids || [])).filter(validLevel);
+    if (!levels.length) {
+      throw new Error('No liquidity on the other side right now');
+    }
+    if (bAmt <= 0n) throw new Error('enter how much you pay or receive');
+    const imp = estimateMarketImpact(book, side, bAmt, viewBasePrec, viewQuotePrec, refPriceInQuote);
+    if (imp.severity === 'high') {
+      const stale = confirmedImpactPct != null && imp.worstDelta > confirmedImpactPct + 1.0;
+      if (!highImpactConfirmed || stale) {
+        throw new Error('High price impact (>5%) — confirm checkbox before submitting');
+      }
+    }
+    const amount = inv ? qAmt : bAmt;
+    if (amount <= 0n) throw new Error('enter how much you pay or receive');
+
+    // Never silently fall back to uncapped market order when a slippage cap is selected!
+    if (slippageCap != null) {
+      if (!supportsNoRest) {
+        // Wallet does not advertise order-no-rest; only proceed as market if cap was explicitly disabled or unsupported.
+        return { type: 'market', base: canon.base, quote: canon.quote, side: cs, amount: amount.toString() };
+      }
+      const capViewPrice = limitPriceForSlippage(imp.bestPrice, side, slippageCap, viewQuotePrec);
+      if (!capViewPrice || capViewPrice <= 0n) {
+        throw new Error('Slippage cap price is outside the market tick precision');
+      }
+      const capCanonPrice = inv
+        ? invertPriceToCanon(capViewPrice, side, viewQuotePrec, canonQuotePrec)
+        : capViewPrice;
+      return {
+        type: 'limit',
+        base: canon.base,
+        quote: canon.quote,
+        side: cs,
+        amount: amount.toString(),
+        price: capCanonPrice.toString(),
+        rest: false,
+      };
+    }
+    return { type: 'market', base: canon.base, quote: canon.quote, side: cs, amount: amount.toString() };
+  }
+
+  // Limit or Auction order: round inverted canonical prices strictly in the user's favor.
+  if (viewPriceAtoms == null || big(viewPriceAtoms) <= 0n) throw new Error('enter a price above zero');
+  const pCanon = inv
+    ? invertPriceToCanon(viewPriceAtoms, side, viewQuotePrec, canonQuotePrec)
+    : big(viewPriceAtoms);
+  const amount = inv ? qAmt : bAmt;
+  if (amount <= 0n) throw new Error('enter how much you pay or receive');
+  return {
+    type,
+    base: canon.base,
+    quote: canon.quote,
+    side: cs,
+    amount: amount.toString(),
+    price: pCanon.toString(),
+  };
+}
+
+// The book read the other way round: skips malformed price <= 0 or size <= 0 levels.
 export function invertBook(book) {
-  const flip = (l) => ({ ...l, price: l.price > 0 ? 1 / l.price : 0, size: l.total, total: l.size });
+  const flip = (l) => ({ ...l, price: 1 / l.price, size: l.total, total: l.size });
   const run = (levels) => { let d = 0n; for (const l of levels) { d += l.size; l.depth = d; } return levels; };
-  const asks = run((book.bids || []).map(flip).sort((a, b) => a.price - b.price));
-  const bids = run((book.asks || []).map(flip).sort((a, b) => b.price - a.price));
+  const asks = run((book.bids || []).filter(validLevel).map(flip).sort((a, b) => a.price - b.price));
+  const bids = run((book.asks || []).filter(validLevel).map(flip).sort((a, b) => b.price - a.price));
   return { asks, bids, best: { ask: asks[0] ? asks[0].price : null, bid: bids[0] ? bids[0].price : null } };
 }
 
@@ -264,7 +383,7 @@ export function spendableOf(b) {
 }
 
 export function estimateQuote(book, side, quoteAtoms) {
-  const levels = side === 'buy' ? (book.asks || []) : (book.bids || []);
+  const levels = (side === 'buy' ? (book.asks || []) : (book.bids || [])).filter(validLevel);
   let left = BigInt(quoteAtoms ?? 0), base = 0n, quote = 0n;
   for (const l of levels) {
     if (left <= 0n) break;
