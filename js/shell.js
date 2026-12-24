@@ -14,7 +14,7 @@ import { mountPortfolio } from './portfolio-page.js';
 const VIEWS = { 'index.html': mountMarkets, 'market.html': mountPair, 'portfolio.html': mountPortfolio };
 const root = document.getElementById('view');
 const base = location.pathname.replace(/[^/]*$/, '');      // the folder the site is served from
-const pageOf = (u) => { const f = u.pathname.slice(base.length); return VIEWS[f] ? f : f === '' ? 'index.html' : null; };
+const pageOf = (u) => { if (!u.pathname.startsWith(base)) return null; const f = u.pathname.slice(base.length); return VIEWS[f] ? f : f === '' ? 'index.html' : null; };
 let current = null;   // { page, life, view }
 
 function show() {

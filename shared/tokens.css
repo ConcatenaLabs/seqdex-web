@@ -35,10 +35,57 @@ button { font-family: var(--disp); cursor: pointer; }
 
 .wrap { max-width: 1180px; margin: 0 auto; padding: 0 22px 70px; }
 
-/* topbar */
+/* shared ecosystem topbar */
+.seq-topbar {
+  position: sticky; top: 0; z-index: 40; width: 100%;
+  background: rgba(12, 15, 20, .92);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid #232a36;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  box-sizing: border-box;
+}
+.seq-topbar *, .seq-topbar *::before, .seq-topbar *::after { box-sizing: border-box; }
+.seq-topbar-in {
+  max-width: 1180px; margin: 0 auto; padding: 12px 24px;
+  display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+}
+.seq-topbar-brand {
+  display: inline-flex; align-items: center; gap: 11px;
+  text-decoration: none; color: #eef1f5;
+  font-size: 20px; font-weight: 700; letter-spacing: -.01em; line-height: 1.15;
+  flex-shrink: 0; white-space: nowrap;
+}
+.seq-topbar-brand:hover { text-decoration: none; color: #eef1f5; }
+.seq-topbar-brand img { width: 32px; height: 32px; display: block; flex-shrink: 0; }
+.seq-topbar-accent { color: #f5b301; }
+.seq-topbar-nav { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.seq-topbar-link {
+  color: #9aa4b2; font-size: 14px; font-weight: 500; line-height: 1.3;
+  padding: 6px 11px; border-radius: 999px; border: 1px solid transparent;
+  text-decoration: none; white-space: nowrap;
+  transition: background .14s, color .14s, border-color .14s;
+}
+.seq-topbar-link:hover { color: #eef1f5; background: rgba(255, 255, 255, .05); text-decoration: none; }
+.seq-topbar-link[aria-current="page"] {
+  color: #f5b301; background: rgba(245, 179, 1, .11);
+  border-color: rgba(245, 179, 1, .35); font-weight: 600;
+}
+.seq-topbar-link[aria-current="page"]:hover { color: #f5b301; background: rgba(245, 179, 1, .16); }
+.seq-topbar-right { position: relative; display: flex; align-items: center; gap: 10px; margin-left: auto; }
+@media (max-width: 720px) {
+  .seq-topbar-in { padding: 10px 16px; gap: 10px; }
+  .seq-topbar-nav {
+    order: 3; width: 100%; overflow-x: auto; flex-wrap: nowrap; gap: 4px;
+    padding-top: 8px; border-top: 1px solid #232a36; scrollbar-width: none;
+  }
+  .seq-topbar-nav::-webkit-scrollbar { display: none; }
+  .seq-topbar-link { padding: 5px 10px; font-size: 13px; }
+}
+
+/* page sub-topbar */
 .topbar { position: relative;
-  display: flex; align-items: center; gap: 26px; flex-wrap: wrap;
-  padding: 16px 0; margin-bottom: 26px;
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 10px 0; margin-bottom: 20px;
   border-bottom: 1px solid var(--line);
 }
 .wordmark { display: flex; align-items: baseline; gap: 9px; font-weight: 700; font-size: 19px; letter-spacing: .4px; color: var(--txt); }
@@ -74,15 +121,15 @@ button { font-family: var(--disp); cursor: pointer; }
 .connect-btn {
   border: 1px solid var(--line); background: var(--panel); color: var(--txt);
   border-radius: 999px; padding: 8px 16px; font-size: 13px; font-weight: 600;
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px; white-space: nowrap;
 }
 .connect-btn:hover { border-color: var(--accent); }
-.connect-btn .st { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.connect-btn .st { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
 .connect-btn.ok .st { background: var(--green); }
 .connect-btn .addr { font-family: var(--mono); font-size: 12px; color: var(--dim); }
 /* The chooser under the connect button: one row per wallet this site connects to. */
 .connect-menu {
-  position: absolute; right: 16px; top: calc(100% + 6px); z-index: 20; min-width: 260px;
+  position: absolute; right: 0; top: calc(100% + 8px); z-index: 50; min-width: 260px;
   background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 10px;
   display: flex; flex-direction: column; gap: 6px; box-shadow: 0 10px 30px rgba(0,0,0,.45);
 }
