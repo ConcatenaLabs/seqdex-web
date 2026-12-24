@@ -42,19 +42,20 @@ default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
   compute strictly in the shown base and quote. `?pair=` accepts both verified tickers
   and exact 64-hex asset IDs so unverified pairs always open the right market.
 - **The book.** Only orders the wallet settles in one step, merged
-  (`shared/market-book.js`): between two Sequentia assets, the orders on `/seqob`
-  that fill with their makers away (covenant orders on the chain, and orders resting
-  as leaves in an operator's tree, offer member `resting_leaf`, each at its relay's
-  live size, `statuses[i].active_amount`), read both ways round (an order selling the quote for the base, listed on
-  the reversed market, is a bid); and the two sides of a maker's pool (offer member
-  `pool`), the ask at the pool's ask and the bid at its bid, each at what its coin holds
-  above its reserve, once the wallet settles a pool's fill (its provider lists
-  `dexFillPool`); against BTC, the pure-Lightning quotes on
-  `/seqob-pln` (`ln_direction` 2 or 3). Interactive, cross-chain on-chain and
-  confidential offers stay in the rooms. After a partial fill the relay keeps listing
-  a covenant order at the amount it was signed with; the book reads what the order
-  holds from the relay's fill records (the order rests again at the fill's output
-  2k+1). Levels are grouped by price, with their running depth.
+  (`shared/market-book.js`): between two Sequentia assets, covenant orders on the chain
+  read both ways round (an order selling the quote for the base, listed on the reversed
+  market, is a bid); orders resting as leaves in an operator's tree (offer member
+  `resting_leaf`, each at its relay's live size, `statuses[i].active_amount`) in developer
+  view or when the connected wallet explicitly advertises `market-resting-leaves` (left
+  out in default user view and when disconnected so visitors are not quoted orders the
+  wallet will not take); and the two sides of a maker's pool (offer member `pool`), the
+  ask at the pool's ask and the bid at its bid, each at what its coin holds above its
+  reserve, once the wallet settles a pool's fill (its provider lists `dexFillPool`);
+  against BTC, the pure-Lightning quotes on `/seqob-pln` (`ln_direction` 2 or 3).
+  Interactive, cross-chain on-chain and confidential offers stay in the rooms. After a
+  partial fill the relay keeps listing a covenant order at the amount it was signed with;
+  the book reads what the order holds from the relay's fill records (the order rests again
+  at the fill's output 2k+1). Levels are grouped by price, with their running depth.
 - **Prices and the chart.** A price is the last trade, in the quote's own units; the
   book's spread bar shows the last price (`≈ $USD`) alongside `Spread <amount> (<percent>)`.
   Totals are in the reference currency (or quote asset when unpriced). Clicking any order
@@ -87,7 +88,7 @@ default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
 ## The developer view's surfaces
 
 On a pair's page the developer view adds the routes by name: above the book, "Settles
-in one step" (the default view's merged book) and one chip per route of it (on-chain
+in one step" (the merged book, with resting leaf levels badged) and one chip per route of it (on-chain
 covenant, resting leaf, pools; Lightning against BTC), each showing that route's own
 book alone, with its count of orders; and a Route column on recent trades (the relay's
 `rail` of each). The rooms below keep the routes the one-step book leaves out, each with

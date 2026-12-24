@@ -281,6 +281,13 @@ table.t-tkr .star[aria-pressed="true"] { color: var(--gold); }
 .t-book .bid .bar { background: rgba(61, 220, 132, .13); }
 .t-book .ask > span:first-child { color: var(--sell); font-weight: 600; }
 .t-book .bid > span:first-child { color: var(--buy); font-weight: 600; }
+.t-book .row > .p-cell { display: flex; align-items: center; gap: 4px; overflow: visible; min-width: 0; }
+.t-book .row > .p-cell .p-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.t-leaf-tag {
+  flex: 0 0 auto; padding: 0 4px; border-radius: 3px;
+  font: 600 9.5px/1.4 var(--disp); font-style: normal; text-transform: uppercase;
+  color: var(--lime); border: 1px solid rgba(163, 230, 53, .35); background: rgba(163, 230, 53, .1);
+}
 .t-book .row:hover { background: var(--panel2); }
 .t-spread {
   display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 8px;

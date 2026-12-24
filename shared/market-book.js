@@ -64,9 +64,52 @@ export function remaindersOf(fills) {
   return m;
 }
 
+export function routeOf(o) {
+  if (!o) return 'other';
+  if (o.resting_leaf || o.restingLeaf) return 'leaf';
+  if (o.pool) return 'pool';
+  if (o.covenant) return 'covenant';
+  if (o.lightning) return 'ln';
+  return 'other';
+}
+
+// Counts valid, unexpired, non-zero offers per route for developer-mode route chips.
+// Pools are counted only when `pools` is enabled, matching merged-book eligibility.
+export function routeCountsOf(offers, opts) {
+  const n = { covenant: 0, leaf: 0, pool: 0, ln: 0 };
+  for (const o of offers || []) {
+    const r = routeOf(o);
+    if (!(r in n)) continue;
+    try {
+      if (rowOf(o, { ...opts, pools: !!opts.pools, resting: true })) n[r]++;
+    } catch { /* skip malformed offer */ }
+  }
+  return n;
+}
+
+// Whether the merged market book includes orders resting as leaves in an
+// operator's tree (`resting_leaf`).
+//
+// In developer view (`dev === true`), resting leaf orders stay visible in the
+// merged book and under the "Resting leaf" route filter.
+//
+// In default / user view (`dev === false`), resting leaf orders are excluded
+// when disconnected or when the connected wallet does not explicitly advertise
+// user-mode resting-leaf market fills (`market-resting-leaves`). The
+// developer-mode-only `resting-orders` feature / `fillRestingOrder` rail is
+// never treated as user-mode fillability because wallets refuse it in user mode.
+export function bookIncludesResting({ dev = false, route = 'one', connected = false, features = null } = {}) {
+  if (dev) return true;
+  if (route === 'leaf') return false;
+  if (!connected) return false;
+  if (features instanceof Set) return features.has('market-resting-leaves');
+  if (Array.isArray(features)) return features.includes('market-resting-leaves');
+  return false;
+}
+
 // One order as a row of the merged book, or null when invalid (price <= 0, size <= 0,
 // total <= 0) or not in the default view.
-export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Map(), pools = false, nowSec = Math.floor(Date.now() / 1000) }) {
+export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Map(), pools = false, resting = false, nowSec = Math.floor(Date.now() / 1000) }) {
   if (!o) return null;
   if (Number(o.expires_at_unix || 0) > 0 && Number(o.expires_at_unix) <= nowSec) return null;
   const scale = Math.pow(10, basePrec - quotePrec);
@@ -89,12 +132,14 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
     if (!pr || pr.size <= 0n || pr.total <= 0n || !(pr.price > 0) || !Number.isFinite(pr.price)) return null;
     return pr;
   }
-  const ct = o.covenant || o.resting_leaf;
+  const rl = o.resting_leaf || o.restingLeaf;
+  if (rl && !resting) return null;
+  const ct = o.covenant || rl;
   if (!ct) return null;
   const num = big(ct.rate_num), den = big(ct.rate_den);
   if (num <= 0n || den <= 0n) return null;
   let locked;
-  if (o.resting_leaf) {
+  if (rl) {
     locked = big(o._active ?? ct.value);
   } else {
     const at = `${ct.covenant_txid}:${Number(ct.covenant_vout || 0)}`;
@@ -119,14 +164,18 @@ export function rowOf(o, { base, quote, basePrec, quotePrec, remainders = new Ma
 
 export function mergeBook(offers, opts) {
   const rows = (offers || []).map((o) => {
-    try { return rowOf(o, opts); } catch { return null; }
+    try {
+      const r = rowOf(o, opts);
+      return r ? { r, isResting: !!(o && (o.resting_leaf || o.restingLeaf)) } : null;
+    } catch { return null; }
   }).filter(Boolean);
   const level = (side, cmp) => {
     const byPrice = new Map();
-    for (const r of rows.filter((x) => x.side === side)) {
+    for (const { r, isResting } of rows.filter((x) => x.r.side === side)) {
       const k = r.price.toPrecision(10);
-      const l = byPrice.get(k) || { price: r.price, size: 0n, total: 0n, orders: 0 };
+      const l = byPrice.get(k) || { price: r.price, size: 0n, total: 0n, orders: 0, restingOrders: 0 };
       l.size += r.size; l.total += r.total; l.orders += 1;
+      if (isResting) l.restingOrders += 1;
       byPrice.set(k, l);
     }
     const out = [...byPrice.values()].sort(cmp);
