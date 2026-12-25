@@ -20,9 +20,10 @@
 .down { color: var(--sell); }
 .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .t-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
-.t-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); min-height: 42px; }
+.t-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); min-height: 42px; min-width: 0; }
 .t-head h2 { font-size: 13px; font-weight: 700; margin: 0; }
-.t-tabs { display: flex; gap: 2px; flex-wrap: nowrap; }
+.t-tabs { display: flex; gap: 2px; flex-wrap: nowrap; min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.t-tabs::-webkit-scrollbar { display: none; }
 .t-tabs button {
   border: 0; background: none; color: var(--dim); font: 600 12.5px var(--disp);
   padding: 5px 10px; border-radius: 7px; white-space: nowrap;
@@ -191,7 +192,7 @@ table.t-tkr .star[aria-pressed="true"] { color: var(--gold); }
   position: relative; display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
   padding: 10px 14px; margin-bottom: 10px;
 }
-.t-mbar-pair { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.t-mbar-pair { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 1; min-width: 0; max-width: 100%; }
 .t-pair-btn {
   display: inline-flex; align-items: center; gap: 9px;
   border: 1px solid var(--line); background: var(--bg); color: var(--txt);
