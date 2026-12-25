@@ -1,8 +1,9 @@
-// Pro 3-column Trading Terminal + Mobile 390px segmented workspace.
+// Pro Trading Terminal (Bitfinex Tickers sidebar + Chart + Order Book + Ticket) + Mobile workspace.
 // Zero innerHTML; fail-closed relay/book safety; exact BigInt favorable rounding
 // on inverted pairs (BTC/USDX); explicit 1% default slippage cap; hardened
 // high-impact confirmation guard; unknown `?pair=` not-found state.
 import { $, el, developerView, openConnectModal } from '../shared/app.js';
+import { pickerOpen, closePicker } from '../shared/asset-picker.js';
 import { statusLine } from '../shared/status-line.js';
 import { assetMeta, usdFor, priceUsd, parsePairParam, assetSupervised, supervisionNote, isAssetVerified, sanitizeText } from '../shared/meta.js';
 import { MOUNTS } from '../shared/book.js';
@@ -160,21 +161,6 @@ function buildTerminalDom(root) {
   metrics.appendChild(satsBtn);
 
   mbar.appendChild(metrics);
-
-  // Pair-switcher popover anchored under the market header
-  const popover = el('div', 't-card t-pair-pop');
-  popover.id = 'pairPopover';
-  popover.hidden = true;
-  const popHead = el('div', 't-head');
-  popHead.appendChild(el('h2', null, 'Switch Market'));
-  popHead.appendChild(el('span', 't-sp'));
-  const popClose = el('button', 'cm-close', '✕'); popClose.type = 'button'; popClose.id = 'pairPopClose'; popClose.setAttribute('aria-label', 'Close market switcher');
-  popHead.appendChild(popClose);
-  popover.appendChild(popHead);
-  const popBody = el('div'); popBody.id = 'tickers';
-  popover.appendChild(popBody);
-  mbar.appendChild(popover);
-
   root.appendChild(mbar);
 
   const supBanner = el('div', 't-sup-bar'); supBanner.id = 'supBanner'; supBanner.hidden = true;
@@ -190,10 +176,26 @@ function buildTerminalDom(root) {
   }
   root.appendChild(mobTabs);
 
-  // ---- 3-Column Pro Desktop Grid ----
+  // ---- 4-Column Desktop Grid (Tickers | Chart | Order Book | Order Ticket) ----
   const term = el('div', 't-term'); term.id = 'termGrid'; term.dataset.mobTab = 'chart';
 
-  // Col 1: Chart Card
+  // Col 1: Bitfinex-style compact Tickers sidebar (persistent on desktop, drawer on narrow screens)
+  const tkShade = el('div', 't-tk-shade'); tkShade.id = 'tkShade';
+  root.appendChild(tkShade);
+  const tickersSide = el('aside', 't-card t-tickers-side'); tickersSide.id = 'tickersSide';
+  const tkHead = el('div', 't-head');
+  tkHead.appendChild(el('h2', null, 'Tickers'));
+  tkHead.appendChild(el('span', 't-sp'));
+  const tkClose = el('button', 'cm-close t-tk-close', '✕');
+  tkClose.type = 'button'; tkClose.id = 'tickersClose';
+  tkClose.setAttribute('aria-label', 'Close tickers panel');
+  tkHead.appendChild(tkClose);
+  tickersSide.appendChild(tkHead);
+  const tkBody = el('div', 't-tk-host'); tkBody.id = 'tickers';
+  tickersSide.appendChild(tkBody);
+  term.appendChild(tickersSide);
+
+  // Col 2: Chart Card
   const chartCard = el('section', 't-card t-chart'); chartCard.id = 'chartCard';
   const cHead = el('div', 't-head');
   const viewTabs = el('div', 't-tabs'); viewTabs.id = 'viewTabs';
@@ -1242,32 +1244,67 @@ export function mountPair(root, life) {
     return fmtPrice(p);
   };
 
-  // ---- Pair-switcher popover + `/` keyboard shortcut ----
-  const pop = $('pairPopover');
+  // ---- Bitfinex Tickers sidebar (desktop >1396px) / drawer (<=1396px) + `/` shortcut ----
+  const tickersSide = $('tickersSide');
+  const tkShade = $('tkShade');
   const switchBtn = $('pairSwitchBtn');
-  let popOpen = false;
-  function setPopOpen(next) {
-    popOpen = !!next;
-    pop.hidden = !popOpen;
-    switchBtn.setAttribute('aria-expanded', String(popOpen));
-    if (popOpen) setTimeout(() => tickers.focusSearch(), 0);
+  let drawerOpen = false;
+  const isSidebarCollapsed = () => !!(window.matchMedia && window.matchMedia('(max-width: 1396px)').matches);
+  let wasCollapsed = isSidebarCollapsed();
+  function setDrawerOpen(next) {
+    if (!isSidebarCollapsed()) {
+      drawerOpen = false;
+      tickersSide.classList.remove('open');
+      tkShade.classList.remove('open');
+      switchBtn.setAttribute('aria-expanded', 'false');
+      if (next) setTimeout(() => tickers.focusSearch(), 0);
+      return;
+    }
+    drawerOpen = !!next;
+    if (!drawerOpen) closePicker();
+    tickersSide.classList.toggle('open', drawerOpen);
+    tkShade.classList.toggle('open', drawerOpen);
+    switchBtn.setAttribute('aria-expanded', String(drawerOpen));
+    if (drawerOpen) setTimeout(() => tickers.focusSearch(), 0);
   }
-  switchBtn.onclick = (e) => { e.stopPropagation(); setPopOpen(!popOpen); };
-  $('pairPopClose').onclick = () => setPopOpen(false);
-  const onDocClick = (e) => { if (popOpen && !pop.contains(e.target) && !switchBtn.contains(e.target)) setPopOpen(false); };
+  switchBtn.onclick = (e) => {
+    e.stopPropagation();
+    if (isSidebarCollapsed()) setDrawerOpen(!drawerOpen);
+    else tickers.focusSearch();
+  };
+  $('tickersClose').onclick = () => setDrawerOpen(false);
+  tkShade.onclick = () => setDrawerOpen(false);
+  const onSidebarResize = () => {
+    const collapsed = isSidebarCollapsed();
+    if (collapsed !== wasCollapsed) {
+      wasCollapsed = collapsed;
+      closePicker();
+      if (!collapsed && drawerOpen) setDrawerOpen(false);
+    }
+  };
   const onKeyDown = (e) => {
-    if (e.key === 'Escape' && popOpen) { setPopOpen(false); switchBtn.focus(); return; }
-    if (e.key === '/' && !popOpen && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === 'Escape') {
+      if (pickerOpen()) {
+        closePicker();
+        const anchorBtn = $('tkAnchorS');
+        if (anchorBtn) anchorBtn.focus();
+        return;
+      }
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.swpop')) return;
+      if (drawerOpen) { setDrawerOpen(false); switchBtn.focus(); }
+      return;
+    }
+    if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const tag = (document.activeElement && document.activeElement.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       e.preventDefault();
-      setPopOpen(true);
+      setDrawerOpen(true);
     }
   };
-  document.addEventListener('click', onDocClick);
+  window.addEventListener('resize', onSidebarResize);
   document.addEventListener('keydown', onKeyDown);
   life.add(() => {
-    document.removeEventListener('click', onDocClick);
+    window.removeEventListener('resize', onSidebarResize);
     document.removeEventListener('keydown', onKeyDown);
   });
 
@@ -1461,7 +1498,7 @@ export function mountPair(root, life) {
     compact: true,
     current: () => view,
     onPick: (r) => {
-      setPopOpen(false);
+      setDrawerOpen(false);
       if (!view || view.base !== r.base || view.quote !== r.quote) {
         setPair({ base: r.base, quote: r.quote }, { push: true });
       }
@@ -1471,9 +1508,11 @@ export function mountPair(root, life) {
   life.add(tickers.stop);
 
   function defaultPair(list) {
-    let best = list[0];
+    const verified = list.filter((t) => isAssetVerified(t.base) && isAssetVerified(t.quote));
+    const pool = verified.length ? verified : list;
+    let best = pool[0];
     let bestScore = -1;
-    for (const t of list) {
+    for (const t of pool) {
       const vol = volumeOf(t, assetMeta, priceUsd, tk) || 0;
       const score = vol + Number(t.trades_24h || 0);
       if (score > bestScore) { bestScore = score; best = t; }

@@ -21,22 +21,29 @@ sees unless the wallet is in developer mode or the site's override says otherwis
 (`?view=developer|default|wallet`, kept in the browser). Their words are in the
 default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
 
-- **Markets** (`index.html`, `js/markets-page.js`): the canonical single-row Markets
-  table (`js/tickers-panel.js` on `shared/tickers.js`), from the relay's one answer for
-  every market (`/seqob/v1/tickers`). Every market renders once in human display
-  orientation (`orientDisplay`: fiat stablecoins > BTC > SEQ/tSEQ > other assets, so
-  Bitcoin displays as `BTC / USDX`, never `USDX / BTC`). Horizontal quote chips
-  (`USDX · BTC · tSEQ · EURX · All`, defaulting to `USDX`) filter markets; columns are
-  sortable (`Market`, `Last Price` + `$USD`, `24h %`, `Spread`, `24h High / Low`,
-  `24h Volume`, `7d`), search is debounced across ticker/name/issuer/asset ID, inactive
-  and unverified pairs stay folded behind a toggle, rows are semantic `<a href>` links
-  paginated at 50/page with keyed in-place updates on 15s polls.
+- **Markets** (`index.html`, `js/markets-page.js`): the Bitfinex-style grouped Tickers
+  panel (`js/tickers-panel.js` on `shared/tickers.js`), from the relay's one answer for
+  every market (`/seqob/v1/tickers`). Every market trades both ways and produces two
+  directional rows (`rowsOfTicker`). Under `Any` (default), markets are grouped by base
+  asset (BTC first, then verified active assets by 24h volume, then active unverified
+  assets by 24h volume, with verified active counterparties ranked ahead of unverified
+  active ones so active ticker squatters cannot outrank verified active assets); picking any asset via quick-filter
+  chips (`Any · USDX · BTC · tSEQ · EURX`) or the `Priced in` asset chooser (`openPicker`)
+  shows every pair trading against that asset, priced in it. All active markets (including
+  bridged and unverified assets, with trust and supervision badges) are shown by default;
+  only zero-activity markets fold behind a toggle, while headline `Active Markets`,
+  `24h Volume`, and `24h Trades` totals deduplicate by underlying market so volume and
+  trade counts are never double-counted. Columns are sortable, search is debounced across
+  ticker/name/issuer/asset ID, and rows are semantic `<a href>` links updated in place on
+  15s polls (with group-aware pagination above 200 rows).
 - **A pair** (`market.html?pair=tSEQ-USDX`, `js/market-page.js`): a full-width
-  horizontal Market Header strip (searchable pair-switcher popover with `/` shortcut,
-  `⇄` direction flip, live price + `$USD`, 24h metrics, verified issuer and
-  `Supervised` badges) over a 3-column desktop workspace (`Chart | Order Book & Trades | Order Ticket`)
+  horizontal Market Header strip (pair switcher with `/` shortcut, `⇄` direction flip,
+  live price + `$USD`, 24h metrics, verified issuer and `Supervised` badges) over a
+  4-column desktop workspace (`Tickers | Chart | Order Book & Trades | Order Ticket`, with
+  the compact Bitfinex-style Tickers sidebar collapsing into a drawer on narrower screens)
   and bottom blotter (`Open orders | Balances | Trades | Order history`, defaulting to
-  `This market only`). Wire orientation (`orient` / `orientWire`) keeps BTC as quote for
+  `This market only`). Clicking any row in Tickers opens that pair in the chosen direction.
+  Wire orientation (`orient` / `orientWire`) keeps BTC as quote for
   wallet and `/seqob-pln` settlement, while display orientation (`orientDisplay`) and
   view-oriented limit/market estimates (`estimateLimitOrder`, `estimateMarketImpact`)
   compute strictly in the shown base and quote. `?pair=` accepts both verified tickers

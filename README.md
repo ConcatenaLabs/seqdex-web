@@ -14,12 +14,17 @@ DESIGN.md, "Wallets", describes the interface all of them speak, and the extensi
 
 The site has two views, and follows the wallet's mode to choose between them.
 
-**The default view** is a trading terminal. **Markets** (`index.html`) lists each
-market once in canonical human display orientation (fiat stablecoins quote BTC and
-other assets, e.g. `BTC / USDX`), with horizontal quote chips (`USDX · BTC · tSEQ · EURX · All`),
-sortable columns, debounced search, inactive/unverified filtering, and 50/page pagination.
+**The default view** is a trading terminal. **Markets** (`index.html`) shows the
+Bitfinex-style grouped Tickers panel: every market trades both ways (`rowsOfTicker`),
+grouped by base asset under `Any` (BTC first, then verified active assets by volume,
+followed by active bridged/unverified assets with trust and supervision badges), or
+filtered by any anchor via quick chips (`Any · USDX · BTC · tSEQ · EURX`) and the
+`Priced in` asset chooser to show every pair trading against that asset. Columns are
+sortable, search is debounced, zero-activity markets fold behind a toggle, and headline
+24h totals deduplicate by underlying market.
 **A pair** (`market.html?pair=tSEQ-USDX`) features a horizontal Market Header with a
-searchable `/` pair switcher, a 3-column desktop terminal (`Chart | Order Book & Trades | Order Ticket`),
+`/` pair switcher, a 4-column desktop terminal (`Tickers | Chart | Order Book & Trades | Order Ticket`,
+with the compact Tickers sidebar collapsing to a drawer on narrower screens),
 price-impact and slippage previews for market orders, view-accurate limit previews with
 lock expiry, and a blotter (`Open orders | Balances | Trades | Order history`).
 **Portfolio** (`portfolio.html`) displays KPI cards (`Total Value`, `Available`,
