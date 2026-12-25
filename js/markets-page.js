@@ -1,8 +1,8 @@
-// The Markets view: canonical single-row Markets table and 24h exchange totals.
+// The Markets view: Bitfinex-style grouped Tickers panel and deduplicated 24h totals.
 import { el } from '../shared/app.js';
 import { assetMeta, priceUsd } from '../shared/meta.js';
 import { mountTickers, fmtUsd, tk } from './tickers-panel.js';
-import { canonicalMarkets } from '../shared/tickers.js';
+import { marketTotals } from '../shared/tickers.js';
 import { subscribe } from './store.js';
 
 export function mountMarkets(root, life) {
@@ -36,6 +36,12 @@ export function mountMarkets(root, life) {
   tickersHost.id = 'tickers';
   card.appendChild(tickersHost);
 
+  card.appendChild(el(
+    'p',
+    't-small t-markets-note',
+    'Each price is the last trade, in the asset named beside it. Volume is in US dollars, counted once per market.',
+  ));
+
   root.appendChild(card);
 
   let held = new Set();
@@ -43,21 +49,15 @@ export function mountMarkets(root, life) {
     held: () => held,
     onData(tickers) {
       if (!life.alive) return;
-      const { rows, totalActive } = canonicalMarkets(tickers, {
-        showInactive: true,
+      const totals = marketTotals(tickers, {
         meta: assetMeta,
         refPrice: priceUsd,
         tickerOf: tk,
       });
-      let vol = 0, trades = 0;
-      for (const r of rows) {
-        vol += r.volume || 0;
-        trades += r.trades || 0;
-      }
-      stMarkets.textContent = String(totalActive);
+      stMarkets.textContent = String(totals.activeMarkets);
       // Drop cents from headline volume for clean readability.
-      stVolume.textContent = '$' + fmtUsd(vol, 0);
-      stTrades.textContent = trades.toLocaleString('en-US');
+      stVolume.textContent = '$' + fmtUsd(totals.volume, 0);
+      stTrades.textContent = totals.trades.toLocaleString('en-US');
     },
   });
 
