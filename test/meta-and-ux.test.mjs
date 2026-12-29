@@ -130,6 +130,8 @@ test('zero innerHTML sinks across UI modules and zero inline <script> blocks acr
   const files = [
     '../shared/asset-picker.js',
     '../shared/app.js',
+    '../shared/endpoints.js',
+    '../shared/light-verify.js',
     '../js/markets-page.js',
     '../js/tickers-panel.js',
     '../js/market-page.js',

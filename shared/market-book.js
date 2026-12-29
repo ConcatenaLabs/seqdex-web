@@ -9,7 +9,7 @@
 //  - Human display orientation (`orientDisplay`): fiat stablecoins quote BTC
 //    and all assets (`BTC / USDX` at ~$47,570, never `USDX / BTC` or `BTC / GOLD`).
 
-import { poolRowOf } from './pool-room.js';
+import { poolRowOf, displayHex } from './pool-room.js';
 
 const big = (v) => BigInt(v ?? 0);
 
@@ -455,4 +455,158 @@ export function estimateQuote(book, side, quoteAtoms) {
     left -= take;
   }
   return { base, quote, short: left > 0n };
+}
+
+// Matches wallet `lotFit` semantics: largest fill <= `want` and <= `locked` that is at
+// least `minLot` and never leaves a non-zero remainder smaller than `minLot`.
+export function lotFitAtoms(locked, minLot, want) {
+  const cap = big(locked);
+  const w = big(want);
+  if (cap <= 0n || w <= 0n) return 0n;
+  const lot = big(minLot) > 0n ? big(minLot) : 1n;
+  let f = w < cap ? w : cap;
+  if (f < lot) return 0n;
+  const rest = cap - f;
+  if (rest > 0n && rest < lot) {
+    f = cap - lot;
+    if (f < lot) return 0n;
+  }
+  return f;
+}
+
+function takeableBaseAtoms(o, row, budgetBase, { params, remainders }) {
+  if (!o || !row || budgetBase <= 0n) return 0n;
+
+  if (params.quote === 'BTC') {
+    const allowPartial = Boolean(o.allow_partial ?? o.allowPartial);
+    if (!allowPartial) {
+      return budgetBase >= row.size ? row.size : 0n;
+    }
+    const minFill = big(o.min_fill ?? o.minFill);
+    const take = budgetBase < row.size ? budgetBase : row.size;
+    if (take <= 0n || (minFill > 0n && take < minFill)) return 0n;
+    return take;
+  }
+
+  const pool = o.pool || o.Pool;
+  if (pool) {
+    const take = budgetBase < row.size ? budgetBase : row.size;
+    if (take <= 0n) return 0n;
+    const minLot = big(pool.min_lot ?? pool.minLot);
+    if (minLot > 0n) {
+      const poolBase = displayHex(pool.base);
+      const movedPoolBase = poolBase === params.base
+        ? take
+        : (row.size > 0n ? (take * row.total + row.size - 1n) / row.size : 0n);
+      if (movedPoolBase < minLot) return 0n;
+    }
+    return take;
+  }
+
+  const rl = o.resting_leaf || o.restingLeaf;
+  const ct = rl || o.covenant || o.Covenant;
+  if (!ct) return 0n;
+
+  const num = big(ct.rate_num ?? ct.rateNum);
+  const den = big(ct.rate_den ?? ct.rateDen);
+  if (num <= 0n || den <= 0n) return 0n;
+  const minLot = big(ct.min_lot ?? ct.minLot);
+
+  let locked;
+  if (rl) {
+    locked = big(o._active ?? ct.value);
+  } else {
+    const txid = ct.covenant_txid ?? ct.covenantTxid;
+    const at = `${txid}:${Number(ct.covenant_vout ?? ct.covenantVout ?? 0)}`;
+    locked = remainders.has(at) ? big(remainders.get(at)) : big(o.offer_amount);
+  }
+  if (locked <= 0n) return 0n;
+
+  if (params.side === 'buy') {
+    return lotFitAtoms(locked, minLot, budgetBase);
+  }
+  const filledQuote = lotFitAtoms(locked, minLot, (budgetBase * den) / num);
+  if (filledQuote <= 0n) return 0n;
+  return (filledQuote * num + den - 1n) / den;
+}
+
+// Selects ONLY the valid, unexpired, crossing offers that a canonical order (`params`)
+// will actually match against on the book. Respects wallet `lotFit` / `min_lot` /
+// `allow_partial` / `min_fill` semantics so unfillable high-`min_lot` decoy offers cannot
+// exhaust the match budget, and includes eligible `resting_leaf` offers without reducing
+// the remaining budget for covenant offers. Returns [] for post_only orders, auctions,
+// or non-crossing resting limit placements.
+export function selectMatchedBookOffers(offers, {
+  params,
+  basePrec,
+  quotePrec,
+  remainders = new Map(),
+  pools = false,
+  resting = false,
+  route = 'one',
+  nowSec = Math.floor(Date.now() / 1000),
+} = {}) {
+  if (!params || params.post_only || params.type === 'auction') return [];
+  const targetAmount = big(params.amount || 0);
+  if (targetAmount <= 0n) return [];
+  const wantSide = params.side === 'buy' ? 'ask' : 'bid';
+  const hasLimit = params.price != null && String(params.price).trim() !== '';
+  const limitPrice = hasLimit ? Number(big(params.price)) / Math.pow(10, quotePrec) : null;
+
+  const candidates = [];
+  for (const o of offers || []) {
+    if (!o) continue;
+    if (route !== 'one' && routeOf(o) !== route) continue;
+    let r = null;
+    try {
+      r = rowOf(o, {
+        base: params.base,
+        quote: params.quote,
+        basePrec,
+        quotePrec,
+        remainders,
+        pools,
+        resting,
+        nowSec,
+      });
+    } catch {
+      continue;
+    }
+    if (!r || r.side !== wantSide) continue;
+    if (limitPrice != null) {
+      if (params.side === 'buy' && !(r.price <= limitPrice * (1 + 1e-9))) continue;
+      if (params.side === 'sell' && !(r.price >= limitPrice * (1 - 1e-9))) continue;
+    }
+    candidates.push({ offer: o, row: r });
+  }
+
+  if (!candidates.length) return [];
+
+  candidates.sort((a, b) => (params.side === 'buy'
+    ? a.row.price - b.row.price
+    : b.row.price - a.row.price));
+
+  const matched = [];
+  let remaining = targetAmount;
+  let lastTouchedPrice = null;
+  for (const c of candidates) {
+    const isRestingLeaf = Boolean(c.offer.resting_leaf || c.offer.restingLeaf);
+    if (remaining > 0n) {
+      const budget = isRestingLeaf ? targetAmount : remaining;
+      const takeBase = takeableBaseAtoms(c.offer, c.row, budget, { params, remainders });
+      if (takeBase <= 0n) continue;
+      matched.push(c.offer);
+      if (!isRestingLeaf) {
+        remaining = takeBase >= remaining ? 0n : (remaining - takeBase);
+        lastTouchedPrice = c.row.price;
+      }
+    } else if (lastTouchedPrice != null && Math.abs(c.row.price - lastTouchedPrice) <= lastTouchedPrice * 1e-9) {
+      // Include takeable co-priced offers at the marginal price tier in case the wallet fills any of them.
+      const takeBase = takeableBaseAtoms(c.offer, c.row, targetAmount, { params, remainders });
+      if (takeBase > 0n) matched.push(c.offer);
+    } else {
+      break;
+    }
+  }
+  return matched;
 }

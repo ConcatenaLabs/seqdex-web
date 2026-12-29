@@ -2,7 +2,11 @@
 // Each surface page instantiates it with its mount and its own rules.
 import { $, el } from '../shared/app.js';
 import { assetMeta, fmtAtoms, fmtPrice, assetSupervised, supervisionNote } from '../shared/meta.js';
-import { markets, orderbook, priceOf, pureLnOnly, pureLnMarkets, unexpired } from '../shared/book.js';
+import {
+  markets, orderbook, priceOf, pureLnOnly, pureLnMarkets, unexpired,
+  shouldVerifyBeforeSwap, verifyOfferOnChain, verifyPreSwapQuorum,
+} from '../shared/book.js';
+import { resolveEndpoints, onEndpointsChange } from '../shared/endpoints.js';
 import * as P from '../shared/provider.js';
 
 export function pairLabel(m) {
@@ -478,6 +482,14 @@ export async function runTradePage({ mount, lnOnly = false, confOnly = false, wa
       go.disabled = true;
       st.textContent = 'Waiting for wallet approval…';
       try {
+        const ep = resolveEndpoints();
+        let quorumNote = '';
+        if (shouldVerifyBeforeSwap(ep)) {
+          st.textContent = 'Verifying raw block headers and peer quorum…';
+          const ver = await verifyPreSwapQuorum({ endpoints: ep });
+          if (ver && ver.quorumWarning) quorumNote = ' (' + ver.quorumWarning + ')';
+          st.textContent = 'Waiting for wallet approval…';
+        }
         let res;
         let warning = '';
         if (mode === 'limit') {
@@ -518,7 +530,7 @@ export async function runTradePage({ mount, lnOnly = false, confOnly = false, wa
         st.className = 'status ok';
         st.textContent = 'Filled ' + fmtAtoms(big(res.baseAtoms), bm.precision) + ' ' + bm.ticker +
           (side === 'buy' ? ' for ' : ' receiving ') + fmtAtoms(big(res.quoteAtoms), qm.precision) + ' ' + qm.ticker +
-          ' across ' + okSlices + ' order' + (okSlices === 1 ? '' : 's') + ', all over Lightning.' + warning;
+          ' across ' + okSlices + ' order' + (okSlices === 1 ? '' : 's') + ', all over Lightning.' + warning + quorumNote;
         refreshBook(); loadWallet();
       } catch (e) {
         st.className = 'status err';
@@ -588,6 +600,14 @@ export async function runTradePage({ mount, lnOnly = false, confOnly = false, wa
       btn.disabled = true;
       st.textContent = 'Waiting for wallet approval…';
       try {
+        const ep = resolveEndpoints();
+        let quorumNote = '';
+        if (shouldVerifyBeforeSwap(ep)) {
+          st.textContent = 'Verifying raw block headers, Merkle proof and peer quorum…';
+          const ver = await verifyOfferOnChain(o, { endpoints: ep });
+          if (ver && ver.quorumWarning) quorumNote = ' (' + ver.quorumWarning + ')';
+          st.textContent = 'Waiting for wallet approval…';
+        }
         let res;
         if (fill === 'ln') {
           res = await P.request('dexSwapLn', {
@@ -615,7 +635,7 @@ export async function runTradePage({ mount, lnOnly = false, confOnly = false, wa
           });
           st.className = 'status ok';
           st.textContent = 'Filled. Swap transaction ' + (res.txid ? res.txid.slice(0, 16) + '…' : 'broadcast') +
-            '. Settles in about a block.';
+            '. Settles in about a block.' + quorumNote;
         }
         refreshBook();
         loadWallet();
@@ -633,5 +653,6 @@ export async function runTradePage({ mount, lnOnly = false, confOnly = false, wa
   await loadWallet();
   bookTimer = setInterval(() => { refreshBook(); }, BOOK_POLL_MS);
   mktTimer = setInterval(() => { loadMarkets(); }, MARKETS_POLL_MS);
-  window.addEventListener('pagehide', () => { clearInterval(bookTimer); clearInterval(mktTimer); });
+  const unsubEndpoints = onEndpointsChange(() => { loadMarkets(); refreshBook(); });
+  window.addEventListener('pagehide', () => { clearInterval(bookTimer); clearInterval(mktTimer); unsubEndpoints(); });
 }

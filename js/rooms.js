@@ -1,9 +1,18 @@
 import { initChrome, footer, $, el } from '../shared/app.js';
+import { currentNetwork } from '../shared/meta.js';
 import { markets, pureLnMarkets } from '../shared/book.js';
+import { onEndpointsChange } from '../shared/endpoints.js';
 import * as P from '../shared/provider.js';
 
 const acc = await initChrome('rooms.html');
 footer();
+
+function syncDownloadLink() {
+  const dl = $('roomsDownloadLink');
+  if (dl) dl.href = currentNetwork().downloadsUrl;
+}
+syncDownloadLink();
+onEndpointsChange(syncDownloadLink);
 
 // The leaves room is a developer-mode room: its tile is drawn only while the wallet
 // says it is in developer mode.

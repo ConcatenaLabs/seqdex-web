@@ -70,9 +70,11 @@ merged book and pair orientation (`shared/market-book.js`), the Tickers panel
 `shared/indicators.js`), the leaves and pools rooms (`shared/leaf-room.js`,
 `shared/pool-room.js`), wallet connectors and pairing (`shared/connectors.js`,
 `shared/provider.js`, with real NIP-44 encryption over an in-memory relay in
-`test/pairing.test.mjs`), and order status copy (`shared/order-words.js`,
-`shared/status-line.js`). CI runs them on every pull request and on `master`
-(`.github/workflows/tests.yml`).
+`test/pairing.test.mjs`), multi-endpoint resolution and URL validation
+(`shared/endpoints.js`), client-side raw Sequentia header anchor, Bitcoin PoW,
+Merkle proof, and multi-peer unanimity verification (`shared/light-verify.js`),
+and order status copy (`shared/order-words.js`, `shared/status-line.js`). CI runs
+them on every pull request and on `master` (`.github/workflows/tests.yml`).
 
 End-to-end drivers in sibling repositories serve this checkout as the site:
 

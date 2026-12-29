@@ -6,11 +6,12 @@ import { $, el, developerView, openConnectModal } from '../shared/app.js';
 import { pickerOpen, closePicker } from '../shared/asset-picker.js';
 import { statusLine } from '../shared/status-line.js';
 import { assetMeta, usdFor, priceUsd, parsePairParam, assetSupervised, supervisionNote, isAssetVerified, sanitizeText } from '../shared/meta.js';
-import { MOUNTS } from '../shared/book.js';
+import { relayGetJSON, shouldVerifyBeforeSwap, verifyPreSwapQuorum } from '../shared/book.js';
+import { resolveEndpoints, onEndpointsChange } from '../shared/endpoints.js';
 import {
   orient, orientDisplay, mergeBook, invertBook, remaindersOf, bookIncludesResting, routeOf, routeCountsOf,
   priceAtoms, amountAtoms, minFillAtoms, estimate, estimateQuote,
-  estimateLimitOrder, estimateMarketImpact, buildCanonicalOrder,
+  estimateLimitOrder, estimateMarketImpact, buildCanonicalOrder, selectMatchedBookOffers,
 } from '../shared/market-book.js';
 import * as P from '../shared/provider.js';
 import * as LW from '../shared/vendor/lightweight-charts/lightweight-charts.standalone.production.mjs';
@@ -50,21 +51,16 @@ export function resolveInitialPair(searchStr, parseFn = parsePairParam) {
   return { kind: 'not-found', raw: raw.trim() };
 }
 
-async function getJSON(url) {
-  const r = await fetch(url, { cache: 'no-store' });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.json();
-}
 // Fails closed on relay HTTP / network errors (never silently collapses 502s into []).
 async function bookOffers(mount, base, quote) {
-  const j = await getJSON(`${MOUNTS[mount]}/v1/market/${base}/${quote}/orderbook`);
+  const j = await relayGetJSON(mount, `/v1/market/${base}/${quote}/orderbook`);
   return (j.offers || []).map((o, i) => {
     const st = (j.statuses || [])[i];
     return st && st.active_amount != null ? { ...o, _active: String(st.active_amount) } : o;
   });
 }
 async function relayList(mount, base, quote, what, q = 'limit=500') {
-  const j = await getJSON(`${MOUNTS[mount]}/v1/market/${base}/${quote}/${what}?${q}`);
+  const j = await relayGetJSON(mount, `/v1/market/${base}/${quote}/${what}?${q}`);
   return j[what] || [];
 }
 
@@ -345,6 +341,7 @@ export function createOrderTicket({
   onRefreshBook = () => {},
   onBeginFeatureRead = () => null,
   onSyncBookFeatures = () => false,
+  onVerifyPreSwap = null,
   onSyncSheetInert = () => {},
   fmtDisplayPrice = fmtPrice,
   precFn = prec,
@@ -1040,6 +1037,19 @@ export function createOrderTicket({
         if (limitOpts.takeBackRaw) params.take_back_after = Number(limitOpts.takeBackRaw);
       }
 
+      if (typeof onVerifyPreSwap === 'function') {
+        const verified = await onVerifyPreSwap({
+          type,
+          side,
+          params,
+          onStatus: (msg) => status.say('status', msg),
+        });
+        if (verified && !stillOwnedBeforeDispatch()) {
+          if (isAlive() && myEpoch === pairEpoch) status.say('status err', 'Wallet account changed. Review and submit again.');
+          return;
+        }
+      }
+
       status.say('status', 'Waiting for your approval in the wallet…');
       const r = await provider.request('placeOrder', params);
       if (isAlive()) onRefreshWallet();
@@ -1525,12 +1535,12 @@ export function mountPair(root, life) {
   async function refreshData() {
     if (!view) return;
     const v = view, r = intervalOf(intervalKey);
-    const path = `${MOUNTS.chain}/v1/market/${v.base}/${v.quote}`;
+    const sub = `/v1/market/${v.base}/${v.quote}`;
     const limit = r.span ? Math.min(1000, Math.ceil(r.span / r.interval) + 50) : 1000;
     const [tkr, cd, tr] = await Promise.all([
-      getJSON(path + '/ticker').catch(() => null),
-      getJSON(path + `/candles?interval=${r.interval}&limit=${limit}`).catch(() => null),
-      getJSON(path + '/trades?limit=60').catch(() => null),
+      relayGetJSON('chain', sub + '/ticker').catch(() => null),
+      relayGetJSON('chain', sub + `/candles?interval=${r.interval}&limit=${limit}`).catch(() => null),
+      relayGetJSON('chain', sub + '/trades?limit=60').catch(() => null),
     ]);
     if (view !== v || !life.alive) return;
     ticker = tkr;
@@ -1907,6 +1917,32 @@ export function mountPair(root, life) {
       if (hasBookOffers) applyBook(offersAll, { features: lastKnownFeatures, silentTicket: true });
       return beforeElig !== null && lastAppliedElig !== beforeElig;
     },
+    onVerifyPreSwap: async ({ type, params, onStatus }) => {
+      if (!params || params.post_only || type === 'auction' || !canon) return false;
+      const ep = resolveEndpoints();
+      if (!shouldVerifyBeforeSwap(ep)) return false;
+      const isDev = developerView(state.mode);
+      const connected = !!P.account();
+      const activeRoute = isDev ? route : 'one';
+      const matched = selectMatchedBookOffers(offersAll, {
+        params,
+        basePrec: prec(canon.base),
+        quotePrec: prec(canon.quote),
+        remainders: lastRemainders,
+        pools: connected && !!lastPools,
+        resting: bookIncludesResting({ dev: isDev, route: activeRoute, connected, features: lastKnownFeatures }),
+        route: activeRoute,
+      });
+      // Skip pre-swap offer verification for non-crossing resting limit placements that lift nothing.
+      if (!matched.length) return false;
+      if (onStatus) onStatus('Verifying raw headers, Merkle proofs and peer quorum…');
+      const res = await verifyPreSwapQuorum({ offers: matched, endpoints: ep });
+      if (res && res.quorumWarning) {
+        const epBtn = $('btnEndpoints');
+        if (epBtn) epBtn.title = res.quorumWarning;
+      }
+      return true;
+    },
     onSyncSheetInert: syncSheetInert,
     fmtDisplayPrice,
   });
@@ -1933,6 +1969,11 @@ export function mountPair(root, life) {
     fetchTickers().then((list) => { if (life.alive && !view && list.length) setPair(defaultPair(list)); }).catch(() => {});
   }
   life.add(subscribe(() => { ticket.syncWalletState(); refreshOrders(); readMode(); }));
+  life.add(onEndpointsChange(() => {
+    refreshBook();
+    refreshData();
+    tickers.reload();
+  }));
   life.every(refreshBook, BOOK_POLL_MS);
   life.every(refreshData, DATA_POLL_MS);
 
