@@ -13,7 +13,11 @@
 // and fill records are the on-chain relay's, joined in shared/leaf-room.js.
 import { initChrome, footer, $, el } from '../shared/app.js';
 import { assetMeta, fmtAtoms, usdFor } from '../shared/meta.js';
-import { MOUNTS, markets, orderbook, unexpired } from '../shared/book.js';
+import {
+  markets, orderbook, unexpired, relayGetJSON,
+  shouldVerifyBeforeSwap, verifyOfferOnChain, verifyPreSwapQuorum,
+} from '../shared/book.js';
+import { resolveEndpoints, onEndpointsChange } from '../shared/endpoints.js';
 import { fillableState, takeView, rateOf, servesPair, covenantOutpoint, restingRow, restingFillView } from '../shared/leaf-room.js';
 import * as P from '../shared/provider.js';
 
@@ -274,9 +278,16 @@ function drawPlace() {
       const h = Number(hours.value.trim() || '0');
       if (h > 0) params.expiry = String(Math.floor(Date.now() / 1000) + Math.round(h * 3600));
       b.disabled = true;
+      const ep = resolveEndpoints();
+      let quorumNote = '';
+      if (shouldVerifyBeforeSwap(ep)) {
+        say('placeStatus', '', 'Verifying chain headers and peer quorum…');
+        const ver = await verifyPreSwapQuorum({ endpoints: ep });
+        if (ver && ver.quorumWarning) quorumNote = ' ' + ver.quorumWarning;
+      }
       say('placeStatus', '', 'Waiting for your approval in the wallet…');
       const out = await P.request('placeOrderFromLeaves', params);
-      say('placeStatus', 'ok', `Placed: order ${short(out.order, 16)} (${out.state}). It rests once its round is final; the wallet lists it then.`);
+      say('placeStatus', 'ok', `Placed: order ${short(out.order, 16)} (${out.state}). It rests once its round is final; the wallet lists it then.${quorumNote}`);
       await refresh();
     } catch (e) {
       say('placeStatus', 'err', e.message);
@@ -388,9 +399,16 @@ function drawRest() {
       const params = { sell: sell.value, want: want.value, amount: amount.value.trim(), rate_num: r.num, rate_den: r.den };
       if (lot.value.trim()) params.min_lot = lot.value.trim();
       b.disabled = true;
+      const ep = resolveEndpoints();
+      let quorumNote = '';
+      if (shouldVerifyBeforeSwap(ep)) {
+        say('restStatus', '', 'Verifying chain headers and peer quorum…');
+        const ver = await verifyPreSwapQuorum({ endpoints: ep });
+        if (ver && ver.quorumWarning) quorumNote = ' ' + ver.quorumWarning;
+      }
       say('restStatus', '', 'Waiting for your approval in the wallet…');
       const out = await P.request('restOrder', params);
-      say('restStatus', 'ok', `Rested: order ${short(out.order, 16)} (${out.state}). Its round makes the leaf; the wallet lists it once the operator holds it.`);
+      say('restStatus', 'ok', `Rested: order ${short(out.order, 16)} (${out.state}). Its round makes the leaf; the wallet lists it once the operator holds it.${quorumNote}`);
       await refresh();
     } catch (e) {
       say('restStatus', 'err', e.message);
@@ -402,11 +420,19 @@ async function fillResting(r, amount, btn) {
   say('restFillStatus', '', 'Waiting for your approval in the wallet…');
   btn.disabled = true;
   try {
+    const ep = resolveEndpoints();
+    let quorumNote = '';
+    if (shouldVerifyBeforeSwap(ep)) {
+      say('restFillStatus', '', 'Verifying chain headers and peer quorum…');
+      const ver = await verifyPreSwapQuorum({ endpoints: ep });
+      if (ver && ver.quorumWarning) quorumNote = ' ' + ver.quorumWarning;
+      say('restFillStatus', '', 'Waiting for your approval in the wallet…');
+    }
     const params = { order: r.offer };
     if (amount) params.amount = amount;
     const out = await P.request('fillRestingOrder', params);
     const t = out.answer && out.answer.transfer_id;
-    say('restFillStatus', 'ok', `Filled ${out.filled} for ${out.paid} + fee ${out.fee}${t ? ' (transfer ' + short(t, 16) + ')' : ''}${out.moved_from ? '; the order had moved from ' + short(out.moved_from, 12) + ', and was filled where it rests now' : ''}.`);
+    say('restFillStatus', 'ok', `Filled ${out.filled} for ${out.paid} + fee ${out.fee}${t ? ' (transfer ' + short(t, 16) + ')' : ''}${out.moved_from ? '; the order had moved from ' + short(out.moved_from, 12) + ', and was filled where it rests now' : ''}.${quorumNote}`);
     await refresh();
   } catch (e) {
     say('restFillStatus', 'err', e.message);
@@ -429,6 +455,12 @@ async function take(r, amount, btn) {
   say('takeStatus', '', 'Waiting for your approval in the wallet…');
   btn.disabled = true;
   try {
+    const ep = resolveEndpoints();
+    if (shouldVerifyBeforeSwap(ep)) {
+      say('takeStatus', '', 'Verifying raw block header, Merkle proof and peer quorum…');
+      await verifyOfferOnChain(r.offer, { endpoints: ep });
+      say('takeStatus', '', 'Waiting for your approval in the wallet…');
+    }
     const params = { order: r.offer };
     if (amount) params.amount = amount;
     const out = await P.request('takeOrder', params);
@@ -443,9 +475,8 @@ async function take(r, amount, btn) {
 const pairKey = (pair) => (pair ? pair.base_asset + '/' + pair.quote_asset : '');
 
 async function fillsOf(base, quote) {
-  const r = await fetch(`${MOUNTS.chain}/v1/market/${encodeURIComponent(base)}/${encodeURIComponent(quote)}/fills`, { cache: 'no-store' });
-  if (!r.ok) throw new Error('relay HTTP ' + r.status);
-  return (await r.json()).fills || [];
+  const j = await relayGetJSON('chain', `/v1/market/${encodeURIComponent(base)}/${encodeURIComponent(quote)}/fills`);
+  return (j && j.fills) || [];
 }
 
 async function readAll() {
@@ -538,6 +569,7 @@ async function apply(mode) {
 }
 
 P.onAccountChange(() => { if (S.mode === 'developer') { S.operator = null; drawRoom(); refresh().then(() => { drawPlace(); drawRest(); }).catch(() => {}); } });
+onEndpointsChange(() => { if (S.mode === 'developer') refresh().catch(() => {}); });
 P.onProvider(() => {
   P.onEvent('modeChanged', (d) => apply(d && d.mode));
   P.onEvent('leafTake', () => refresh().catch(() => {}));

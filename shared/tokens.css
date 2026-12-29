@@ -123,6 +123,37 @@ button { font-family: var(--disp); cursor: pointer; }
 .connect-btn.ok .st { background: var(--green); }
 .connect-btn .addr { font-family: var(--mono); font-size: 12px; color: var(--txt); }
 
+.ep-btn {
+  border: 1px solid var(--line); background: var(--panel); color: var(--dim);
+  border-radius: 999px; padding: 7px 12px; font-size: 12.5px; font-weight: 600; line-height: 1.2;
+  display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.ep-btn:hover { border-color: var(--accent); color: var(--txt); background: var(--panel2); }
+.ep-btn .st { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
+.ep-btn.custom { border-color: rgba(61, 220, 132, .4); color: var(--txt); }
+.ep-btn.custom .st { background: var(--green); }
+
+.ep-dialog { width: min(520px, 100%); }
+.ep-field { display: flex; flex-direction: column; gap: 3px; }
+.ep-lbl { font-size: 12.5px; font-weight: 600; color: var(--txt); }
+.ep-hint { font-size: 11.5px; color: var(--dim); }
+.ep-ta {
+  width: 100%; background: var(--panel2); color: var(--txt); border: 1px solid var(--line);
+  border-radius: 9px; padding: 8px 10px; font-size: 12px; line-height: 1.45; resize: vertical;
+  margin-top: 2px;
+}
+.ep-ta:focus { outline: none; border-color: var(--accent); }
+.ep-chk {
+  display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--txt);
+  cursor: pointer; padding-top: 2px;
+}
+.ep-chk input { width: auto; margin: 2px 0 0; }
+.ep-cp-grid { display: grid; grid-template-columns: 165px 1fr; gap: 8px; }
+.ep-cp-grid input { margin-top: 0; font-size: 12px; padding: 7px 9px; }
+.ep-local-banner { border-color: rgba(61, 220, 132, .4); }
+@media (max-width: 520px) { .ep-cp-grid { grid-template-columns: 1fr; } }
+
 /* 1-click Connect Wallet Modal */
 .cm-backdrop {
   position: fixed; inset: 0; z-index: 80;

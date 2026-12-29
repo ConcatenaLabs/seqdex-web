@@ -341,19 +341,49 @@ when not installed, and `Sequentia Core`) under `More wallets` and hiding deskto
 connectors on mobile. The local daemon (`127.0.0.1:7419`) is never probed in the
 background unless it is the chosen connector or the user explicitly expands `More wallets`.
 
-## Endpoints consumed
+## Endpoints consumed and client-side light verification
 
-All HTTP requests go same-origin under `https://sequentiatestnet.com` and are
-read-only:
+`shared/endpoints.js` resolves user-configurable endpoint lists without pinning
+custom deployments to a single hardcoded origin or exposing unowned placeholder
+domains:
 
-- `/registry/index.minimal.json` (asset metadata) and `/prices` (reference
-  prices), loaded by `shared/meta.js`.
-- `/seqob` (on-chain relay mount): `/v1/markets`, `/v1/tickers`, `/v1/rounds`,
-  and per-market `orderbook`, `fills`, `ticker`, `candles` and `trades`.
-- `/seqob-pln` (pure-Lightning relay mount): `/v1/markets` and per-market
-  `orderbook`.
-- `/seqob-conf` (confidential relay mount): `/v1/markets` and per-market
-  `orderbook?confidential=1`.
+- **Sequentia Esplora / API endpoints** (verified live default, expandable to
+  `M >= 3` independent HTTPS hosts for multi-peer quorum),
+- **Bitcoin Esplora endpoints** (`>= 2` verified independent HTTPS hosts by default),
+- **Order-book and metadata endpoints** (configurable HTTPS or loopback base URLs
+  serving `/registry/index.minimal.json`, `/prices`, `/seqob`, `/seqob-pln`, and
+  `/seqob-conf`, failing over across configured peers including non-JSON gateway errors),
+- **Local `127.0.0.1` / `localhost` loopback Esplora override**: any configured
+  loopback Esplora endpoint automatically takes precedence over remote peers with
+  single-node quorum regardless of which wallet connector is active. Wallet
+  download links stay pinned to canonical network URLs and are never derived from
+  third-party relay endpoints.
+
+All user-configured URLs are strictly validated (`https://`, or
+`http://127.0.0.1` / `http://localhost` for loopback, with canonical hostname
+deduplication) and configurable only via explicit user settings in the topbar
+**Endpoints** dialog, `localStorage` (`seqdex.endpoints`), or
+`globalThis.SEQ_ENDPOINTS` — never from unauthenticated URL query parameters —
+with zero fallback to unconfigured origins when custom endpoints are set.
+
+`shared/light-verify.js` is a zero-dependency ES module implementing client-side
+header and proof verification:
+
+- Raw Sequentia block header parsing, `SHA256d` block-hash verification, and
+  direct extraction of the 36-byte Bitcoin anchor (`height` + `hash`) from the
+  verified raw header bytes (never trusting server JSON `/anchorstatus`).
+- Bitcoin 80-byte proof-of-work header-chain verification from a checkpoint
+  (`prevHash`, consensus mainnet/testnet4 `powLimit`, intra-epoch `nBits`
+  continuity, testnet4 20-minute min-difficulty rule, bounded `[0.25x, 4x]`
+  2016-block retarget checks, `SHA256d(header) <= target`) and Bitcoin anchoring
+  supremacy checks (treating any Sequentia block whose anchor is orphaned from
+  Bitcoin's best PoW chain as undone).
+- Transaction Merkle inclusion proof verification against the verified header's
+  `merkle_root`.
+- Multi-peer unanimity quorum (`M >= 3` distinct Sequentia hosts / `>= 2`
+  distinct Bitcoin hosts, or trusted `127.0.0.1` loopback override) evaluated at
+  a common confirmed height and halting immediately on any peer disagreement
+  before an irreversible swap step.
 
 `/seqob-chan` is reserved in `shared/book.js` for the planned P2P channel-offer
 book and is not deployed. Trades and orders never POST directly to a relay from

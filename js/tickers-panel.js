@@ -6,7 +6,8 @@ import {
   assetMeta, priceUsd, fmtAtoms, assetSupervised, supervisionNote,
   formatPairParam, isAssetVerified,
 } from '../shared/meta.js';
-import { MOUNTS } from '../shared/book.js';
+import { relayGetJSON } from '../shared/book.js';
+import { onEndpointsChange } from '../shared/endpoints.js';
 import {
   ANY, tickerGroups, anchorsOf, anchorChipsOf, assetPairCounts,
   hiddenInactiveCount, TICKER_WORDS as W,
@@ -162,11 +163,10 @@ export function toggleFavouritePair(base, quote) {
 
 let cachedTickers = null;
 let cachedAt = 0;
+onEndpointsChange(() => { cachedTickers = null; cachedAt = 0; });
 export async function fetchTickers({ fresh = false } = {}) {
   if (!fresh && cachedTickers && Date.now() - cachedAt < 5000) return cachedTickers;
-  const r = await fetch(MOUNTS.chain + '/v1/tickers', { cache: 'no-store' });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const list = (await r.json()).tickers || [];
+  const list = ((await relayGetJSON('chain', '/v1/tickers')) || {}).tickers || [];
   cachedTickers = list;
   cachedAt = Date.now();
   return list;
@@ -897,6 +897,7 @@ export function mountTickers(host, opts = {}) {
   }
   load(false);
   const timer = opts.pollMs === 0 ? null : setInterval(() => load(true), opts.pollMs || POLL_MS);
+  const unsubEndpoints = onEndpointsChange(() => load(true));
 
   return {
     redraw: draw,
@@ -906,6 +907,7 @@ export function mountTickers(host, opts = {}) {
     stop: () => {
       stopped = true;
       if (timer) clearInterval(timer);
+      unsubEndpoints();
       clearTimeout(debounceTimer);
       document.removeEventListener('keydown', onPickerKeyDown);
       closePicker();

@@ -5,7 +5,8 @@
 //   "Hide small balances (< $1)" toggle, deepest-liquid-market Trade routing,
 //   and Orders/Trades/History blotter with Export CSV.
 import { $, el, openConnectModal } from '../shared/app.js';
-import { assetMeta, assetByTicker, usdFor, priceUsd, NET } from '../shared/meta.js';
+import { assetMeta, assetByTicker, usdFor, priceUsd, currentNetwork } from '../shared/meta.js';
+import { onEndpointsChange } from '../shared/endpoints.js';
 import * as P from '../shared/provider.js';
 import { deepestMarketFor } from '../shared/tickers.js';
 import { fetchTickers, fmtPrice, fmtUsd, fmtMagnitude, tk, pairParam, buildAssetBadges } from './tickers-panel.js';
@@ -82,9 +83,10 @@ export function mountPortfolio(root, life) {
     browse.href = 'index.html';
     ctas.appendChild(browse);
 
-    if (NET.faucetUrl) {
+    const net = currentNetwork();
+    if (net.faucetUrl) {
       const faucet = el('a', 't-btn', 'Faucet ↗');
-      faucet.href = NET.faucetUrl;
+      faucet.href = net.faucetUrl;
       faucet.target = '_blank';
       faucet.rel = 'noopener';
       ctas.appendChild(faucet);
@@ -336,5 +338,9 @@ export function mountPortfolio(root, life) {
   }
 
   life.add(subscribe(render));
+  life.add(onEndpointsChange(() => {
+    if (!P.account()) renderDisconnected();
+    else drawConnected();
+  }));
   return {};
 }

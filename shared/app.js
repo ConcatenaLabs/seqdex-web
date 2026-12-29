@@ -1,6 +1,19 @@
-// Shared page chrome: ecosystem topbar, sub-nav, 1-click Connect Wallet modal, and footer.
+// Shared page chrome: ecosystem topbar, sub-nav, Network Endpoints modal,
+// 1-click Connect Wallet modal, and footer.
 import * as P from './provider.js';
-import { loadMeta, NET } from './meta.js';
+import { loadMeta, currentNetwork } from './meta.js';
+import {
+  DEFAULT_ENDPOINTS,
+  MIN_SEQUENTIA_ENDPOINTS,
+  MIN_BITCOIN_ENDPOINTS,
+  countDistinctPeerHosts,
+  resolveEndpoints,
+  readStoredProfile,
+  saveEndpointSettings,
+  resetEndpointSettings,
+  onEndpointsChange,
+  notifyEndpointsChanged,
+} from './endpoints.js';
 import { CHART_NOTICE } from './chart.js';
 
 export const $ = (id) => document.getElementById(id);
@@ -83,7 +96,7 @@ export function developerView(mode) {
 }
 
 // Canonical ecosystem topbar (keeps /dex/ off public navbars; omits Faucet on mainnet).
-export function ecosystemNavFor(net = NET) {
+export function ecosystemNavFor(net = currentNetwork()) {
   const items = [
     ['/wallet/', 'Wallet', 'sequentia-web-wallet'],
     ['/pools/', 'Pools', null],
@@ -91,6 +104,17 @@ export function ecosystemNavFor(net = NET) {
   ];
   if (net.faucetUrl) items.push([net.faucetUrl, 'Faucet', null]);
   return items;
+}
+
+function populateEcosystemNav(ecoNav, net = currentNetwork()) {
+  if (!ecoNav) return;
+  ecoNav.textContent = '';
+  for (const [href, label, target] of ecosystemNavFor(net)) {
+    const a = el('a', 'seq-topbar-link', label);
+    a.href = href;
+    if (target) a.target = target;
+    ecoNav.appendChild(a);
+  }
 }
 
 function buildEcosystemTopbar() {
@@ -111,19 +135,14 @@ function buildEcosystemTopbar() {
 
   const ecoNav = el('nav', 'seq-topbar-nav');
   ecoNav.setAttribute('aria-label', 'Sequentia ecosystem');
-  for (const [href, label, target] of ecosystemNavFor(NET)) {
-    const a = el('a', 'seq-topbar-link', label);
-    a.href = href;
-    if (target) a.target = target;
-    ecoNav.appendChild(a);
-  }
+  populateEcosystemNav(ecoNav, currentNetwork());
   inner.appendChild(ecoNav);
 
   const right = el('div', 'seq-topbar-right');
   inner.appendChild(right);
 
   header.appendChild(inner);
-  return { header, right };
+  return { header, right, ecoNav };
 }
 
 // Builds a QR code as pure SVG DOM elements (zero innerHTML).
@@ -165,6 +184,11 @@ function isMobileDevice() {
 let openModalFn = null;
 export function openConnectModal() {
   if (openModalFn) openModalFn();
+}
+
+let openEndpointsModalFn = null;
+export function openEndpointsModal() {
+  if (openEndpointsModalFn) openEndpointsModalFn();
 }
 
 export async function initChrome(active) {
@@ -213,6 +237,12 @@ export async function initChrome(active) {
   showDev(null);
 
   const connectHost = ecoRight || bar;
+  const epBtn = el('button', 'ep-btn');
+  epBtn.id = 'btnEndpoints';
+  epBtn.type = 'button';
+  connectHost.appendChild(epBtn);
+  renderEndpointsBtn(epBtn);
+
   const btn = el('button', 'connect-btn');
   btn.id = 'btnConnect';
   btn.type = 'button';
@@ -450,7 +480,7 @@ export async function initChrome(active) {
           else await startPhonePairFlow(c);
         } else if (c.id === 'extension') {
           if (c.present()) await connectWith(c);
-          else window.open(NET.downloadsUrl, '_blank', 'noopener');
+          else window.open(currentNetwork().downloadsUrl, '_blank', 'noopener');
         } else if (c.id === 'local') {
           const ok = await P.probeLocalNow().catch(() => false);
           if (ok) await connectWith(c);
@@ -489,22 +519,253 @@ export async function initChrome(active) {
     }
   }
 
-  openModalFn = () => { showConnectModal(); };
+  function showEndpointsModal() {
+    const restoreTarget = modal ? previouslyFocused : document.activeElement;
+    if (cancelPending) { cancelPending(); cancelPending = null; }
+    if (modal) { modal.remove(); modal = null; }
+    document.removeEventListener('keydown', onEsc);
+    previouslyFocused = restoreTarget;
 
-  P.onAccountChange((acc) => renderConnect(btn, acc));
-  P.onPresence(() => renderConnect(btn, P.account()));
+    const ep = resolveEndpoints();
+    const storedProfile = readStoredProfile(ep.isTestnet);
+
+    const backdrop = el('div', 'cm-backdrop');
+    backdrop.id = 'endpointsModal';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-label', 'Network Endpoints');
+
+    const dialog = el('div', 'cm-dialog ep-dialog');
+    dialog.tabIndex = -1;
+    const head = el('div', 'cm-head');
+    head.appendChild(el('h2', null, 'Network Endpoints'));
+    const closeBtn = el('button', 'cm-close', '✕');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.onclick = closeModal;
+    head.appendChild(closeBtn);
+    dialog.appendChild(head);
+
+    const body = el('div', 'cm-body');
+    dialog.appendChild(body);
+    const errLine = el('div', 'cm-err');
+    errLine.hidden = true;
+    dialog.appendChild(errLine);
+
+    backdrop.appendChild(dialog);
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeModal(); });
+    document.body.appendChild(backdrop);
+    document.addEventListener('keydown', onEsc);
+    modal = backdrop;
+
+    const showErr = (msg) => { errLine.textContent = msg || ''; errLine.hidden = !msg; };
+
+    body.appendChild(el(
+      'p',
+      'cm-sub',
+      'Configure independent HTTPS endpoints (or http://127.0.0.1 / http://localhost for local loopback). Saved locally in this browser with no single-origin fallback.',
+    ));
+
+    if (ep.isLocalEsplora) {
+      const localCard = el('div', 'cm-acct ep-local-banner');
+      localCard.appendChild(el('span', 'cm-acct-lbl', 'Local Loopback Esplora Active'));
+      localCard.appendChild(el(
+        'span',
+        'cm-sub',
+        'Configured http://127.0.0.1 / http://localhost Esplora endpoint(s) take precedence over remote peers with single-node quorum.',
+      ));
+      body.appendChild(localCard);
+    } else {
+      const seqHosts = countDistinctPeerHosts(ep.sequentiaEsplora);
+      const btcHosts = countDistinctPeerHosts(ep.bitcoinEsplora);
+      if (seqHosts < MIN_SEQUENTIA_ENDPOINTS || btcHosts < MIN_BITCOIN_ENDPOINTS) {
+        const hintCard = el('div', 'cm-acct');
+        hintCard.appendChild(el('span', 'cm-acct-lbl', `Single-Peer Verification (${seqHosts} of ${MIN_SEQUENTIA_ENDPOINTS} Sequentia peers)`));
+        hintCard.appendChild(el(
+          'span',
+          'cm-sub',
+          'Raw headers and Merkle proofs are verified on every swap. Add independent HTTPS Esplora endpoints (or a 127.0.0.1 loopback Esplora) for multi-peer unanimity quorum.',
+        ));
+        body.appendChild(hintCard);
+      }
+    }
+
+    const mkField = (id, labelTxt, hintTxt, control) => {
+      const wrap = el('div', 'ep-field');
+      const lbl = el('label', 'ep-lbl', labelTxt);
+      lbl.htmlFor = id;
+      wrap.appendChild(lbl);
+      if (hintTxt) wrap.appendChild(el('span', 'ep-hint', hintTxt));
+      control.id = id;
+      wrap.appendChild(control);
+      body.appendChild(wrap);
+      return control;
+    };
+
+    const netSel = el('select');
+    for (const [val, txt] of [['testnet', 'Sequentia testnet (Bitcoin testnet4)'], ['mainnet', 'Sequentia mainnet (Bitcoin)']]) {
+      const o = el('option', null, txt);
+      o.value = val;
+      netSel.appendChild(o);
+    }
+    netSel.value = ep.isTestnet ? 'testnet' : 'mainnet';
+    mkField('epNetwork', 'Network', null, netSel);
+
+    const mkTextarea = (lines) => {
+      const ta = el('textarea', 'ep-ta mono');
+      ta.rows = 3;
+      ta.spellcheck = false;
+      ta.value = (lines || []).join('\n');
+      return ta;
+    };
+
+    const initialDefs = ep.isTestnet ? DEFAULT_ENDPOINTS.testnet : DEFAULT_ENDPOINTS.mainnet;
+    const seqLines = storedProfile && Array.isArray(storedProfile.sequentiaEsplora)
+      ? storedProfile.sequentiaEsplora
+      : (ep.localEsplora.sequentia ? ep.sequentiaEsplora : initialDefs.sequentiaEsplora);
+    const btcLines = storedProfile && Array.isArray(storedProfile.bitcoinEsplora)
+      ? storedProfile.bitcoinEsplora
+      : (ep.localEsplora.bitcoin ? ep.bitcoinEsplora : initialDefs.bitcoinEsplora);
+    // Seed relay lines strictly from saved profile or canonical defaults so a static
+    // localhost file server origin auto-prepended at runtime is never baked into settings.
+    const relayLines = storedProfile && Array.isArray(storedProfile.relays)
+      ? storedProfile.relays
+      : initialDefs.relays;
+
+    const seqTa = mkField(
+      'epSeqEsplora',
+      'Sequentia Esplora / API endpoints',
+      'One URL per line (at least 3 independent HTTPS peers, or http://127.0.0.1)',
+      mkTextarea(seqLines),
+    );
+    const btcTa = mkField(
+      'epBtcEsplora',
+      'Bitcoin Esplora endpoints',
+      'One URL per line (at least 2 independent HTTPS peers for Bitcoin PoW verification)',
+      mkTextarea(btcLines),
+    );
+    const relayTa = mkField(
+      'epRelays',
+      'Order-book & metadata endpoints',
+      'One URL per line (order books, asset registry, and reference prices)',
+      mkTextarea(relayLines),
+    );
+
+    const verifyLbl = el('label', 'ep-chk');
+    const verifyChk = el('input');
+    verifyChk.type = 'checkbox';
+    verifyChk.id = 'epVerifySwap';
+    verifyChk.checked = !!ep.verifyBeforeSwap;
+    verifyLbl.appendChild(verifyChk);
+    verifyLbl.appendChild(el('span', null, 'Verify raw headers, Merkle proofs & peer unanimity before swaps'));
+    body.appendChild(verifyLbl);
+
+    const cpWrap = el('div', 'ep-cp-grid');
+    const cpHeight = el('input', 'mono');
+    cpHeight.type = 'text';
+    cpHeight.id = 'epBtcCpHeight';
+    cpHeight.inputMode = 'numeric';
+    cpHeight.placeholder = 'Checkpoint height (optional)';
+    cpHeight.value = ep.bitcoinCheckpoint ? String(ep.bitcoinCheckpoint.height) : '';
+    const cpHash = el('input', 'mono');
+    cpHash.type = 'text';
+    cpHash.id = 'epBtcCpHash';
+    cpHash.spellcheck = false;
+    cpHash.placeholder = 'Bitcoin checkpoint 64-hex block hash (optional)';
+    cpHash.value = ep.bitcoinCheckpoint ? ep.bitcoinCheckpoint.hash : '';
+    cpWrap.appendChild(cpHeight);
+    cpWrap.appendChild(cpHash);
+    body.appendChild(cpWrap);
+
+    netSel.onchange = () => {
+      const wantTest = netSel.value === 'testnet';
+      const prof = readStoredProfile(wantTest);
+      const defs = wantTest ? DEFAULT_ENDPOINTS.testnet : DEFAULT_ENDPOINTS.mainnet;
+      seqTa.value = ((prof && Array.isArray(prof.sequentiaEsplora)) ? prof.sequentiaEsplora : defs.sequentiaEsplora).join('\n');
+      btcTa.value = ((prof && Array.isArray(prof.bitcoinEsplora)) ? prof.bitcoinEsplora : defs.bitcoinEsplora).join('\n');
+      relayTa.value = ((prof && Array.isArray(prof.relays)) ? prof.relays : defs.relays).join('\n');
+      verifyChk.checked = prof && typeof prof.verifyBeforeSwap === 'boolean' ? prof.verifyBeforeSwap : true;
+      cpHeight.value = prof && prof.bitcoinCheckpoint ? String(prof.bitcoinCheckpoint.height) : '';
+      cpHash.value = prof && prof.bitcoinCheckpoint ? prof.bitcoinCheckpoint.hash : '';
+    };
+
+    const actions = el('div', 'cm-actions');
+    const saveBtn = el('button', 't-btn cm-primary', 'Save endpoints');
+    saveBtn.type = 'button';
+    saveBtn.id = 'epSave';
+    saveBtn.onclick = async () => {
+      showErr('');
+      try {
+        const hStr = cpHeight.value.trim();
+        const hashStr = cpHash.value.trim();
+        const cp = (hStr || hashStr) ? { height: hStr, hash: hashStr } : null;
+        const payload = {
+          isTestnet: netSel.value === 'testnet',
+          sequentiaEsplora: seqTa.value,
+          bitcoinEsplora: btcTa.value,
+          relays: relayTa.value,
+          verifyBeforeSwap: verifyChk.checked,
+          bitcoinCheckpoint: cp,
+        };
+        saveEndpointSettings(payload, { requireQuorumCounts: false });
+        renderEndpointsBtn(epBtn);
+        closeModal();
+        await loadMeta();
+      } catch (e) {
+        showErr((e && e.message) || String(e));
+      }
+    };
+
+    const resetBtn = el('button', 't-btn', 'Reset defaults');
+    resetBtn.type = 'button';
+    resetBtn.id = 'epReset';
+    resetBtn.onclick = async () => {
+      showErr('');
+      resetEndpointSettings();
+      renderEndpointsBtn(epBtn);
+      closeModal();
+      await loadMeta();
+    };
+
+    const cancelBtn = el('button', 't-btn', 'Cancel');
+    cancelBtn.type = 'button';
+    cancelBtn.onclick = closeModal;
+
+    actions.appendChild(saveBtn);
+    actions.appendChild(resetBtn);
+    actions.appendChild(cancelBtn);
+    body.appendChild(actions);
+
+    setTimeout(() => { try { seqTa.focus(); } catch {} }, 0);
+  }
+
+  openModalFn = () => { showConnectModal(); };
+  openEndpointsModalFn = () => { showEndpointsModal(); };
+
+  P.onAccountChange((acc) => { renderConnect(btn, acc); renderEndpointsBtn(epBtn); });
+  P.onPresence(() => { renderConnect(btn, P.account()); renderEndpointsBtn(epBtn); });
+  onEndpointsChange(() => {
+    renderEndpointsBtn(epBtn);
+    populateEcosystemNav(document.querySelector('.seq-topbar-nav'), currentNetwork());
+    updateFooter();
+  });
+  epBtn.onclick = () => showEndpointsModal();
   btn.onclick = () => showConnectModal();
 
   let restored = Promise.resolve(null);
   const wire = () => {
     renderConnect(btn, P.account());
+    renderEndpointsBtn(epBtn);
     P.watchEvents();
     restored = P.restore();
     P.walletMode().then(showDev).catch(() => {});
     P.onEvent('modeChanged', (d) => showDev(d && d.mode));
   };
   P.onProvider(wire);
-  P.onChoose(() => P.onProvider(wire));
+  P.onChoose(() => {
+    notifyEndpointsChanged();
+    P.onProvider(wire);
+  });
   await Promise.all([P.localReady, P.webWalletReady]);
   await Promise.allSettled([loadMeta(), restored]);
   return P.account();
@@ -514,6 +775,24 @@ export function markNav(page) {
   for (const a of document.querySelectorAll('#devNav a[data-main]')) {
     const m = MAIN.find((x) => x[0] === a.dataset.main);
     a.classList.toggle('on', !!m && (m[0] === page || m[3].includes(page)));
+  }
+}
+
+function renderEndpointsBtn(btn) {
+  const ep = resolveEndpoints();
+  const custom = ep.hasCustom.sequentiaEsplora || ep.hasCustom.bitcoinEsplora || ep.hasCustom.relays || Boolean(ep.bitcoinCheckpoint);
+  const seqHosts = countDistinctPeerHosts(ep.sequentiaEsplora);
+  btn.textContent = '';
+  const st = el('span', 'st');
+  btn.appendChild(st);
+  btn.appendChild(document.createTextNode('Endpoints'));
+  btn.classList.toggle('custom', !!(custom || ep.isLocalEsplora));
+  if (ep.isLocalEsplora) {
+    btn.title = 'Local loopback Esplora active · Configure endpoints';
+  } else if (seqHosts < MIN_SEQUENTIA_ENDPOINTS) {
+    btn.title = `${seqHosts} of ${MIN_SEQUENTIA_ENDPOINTS} Sequentia peers configured · Add independent peers for multi-peer quorum`;
+  } else {
+    btn.title = custom ? 'Multi-peer quorum endpoints active · Configure endpoints' : 'Configure network endpoints';
   }
 }
 
@@ -531,8 +810,18 @@ function renderConnect(btn, acc) {
   }
 }
 
+let footerOpts = null;
+function updateFooter() {
+  const existing = document.querySelector('.wrap > .foot');
+  if (!existing || !footerOpts) return;
+  existing.remove();
+  footer(footerOpts);
+}
+
 // The footer; `chart` adds the chart library's notice and its link.
 export function footer({ chart = false } = {}) {
+  footerOpts = { chart };
+  const net = currentNetwork();
   const f = el('div', 'foot');
   const mk = (href, txt, ext = true) => {
     const a = el('a', null, txt);
@@ -540,9 +829,9 @@ export function footer({ chart = false } = {}) {
     if (ext) { a.target = '_blank'; a.rel = 'noopener'; }
     return a;
   };
-  f.appendChild(el('span', null, 'SeqDEX · non-custodial · ' + NET.networkLabel));
-  f.appendChild(mk(NET.explorerUrl, 'Explorer', false));
-  f.appendChild(mk(NET.downloadsUrl, 'Wallet downloads', true));
+  f.appendChild(el('span', null, 'SeqDEX · non-custodial · ' + net.networkLabel));
+  f.appendChild(mk(net.explorerUrl, 'Explorer', false));
+  f.appendChild(mk(net.downloadsUrl, 'Wallet downloads', true));
   f.appendChild(mk('https://github.com/ConcatenaLabs/seqdex-web', 'Source', true));
   if (chart) f.appendChild(mk(CHART_NOTICE.href, CHART_NOTICE.text, true));
   document.querySelector('.wrap').appendChild(f);

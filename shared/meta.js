@@ -3,7 +3,16 @@
 // are untrusted text sanitized and clamped by the UI, and precision defaults are
 // never guessed for real sends (the wallet enforces that side).
 
+import {
+  resolveEndpoints,
+  fetchJsonFromEndpoints,
+  validateEndpointUrl,
+  onEndpointsChange,
+} from './endpoints.js';
+
 const TESTNET_POLICY_HEX = 'c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40';
+const TESTNET_DOWNLOADS_URL = 'https://sequentiatestnet.com/download/';
+const MAINNET_DOWNLOADS_URL = 'https://sequentia.io/download/';
 
 // Strips ASCII/C1 controls, Unicode bidi overrides, zero-width/invisible format
 // chars, Hangul/Mongolian fillers, variation selectors, and Unicode Tag chars.
@@ -20,15 +29,11 @@ export function sanitizeText(s, maxLen = 48) {
   return Array.from(out).slice(0, maxLen).join('');
 }
 
-export function detectNetwork(loc = globalThis.location, override = globalThis.SEQ_NET_CONFIG) {
-  const host = (loc && typeof loc.hostname === 'string' ? loc.hostname : '').toLowerCase();
-  const isTestnet = override && typeof override.isTestnet === 'boolean'
-    ? override.isTestnet
-    : (!host || host.includes('testnet') || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.test'));
-  const origin = (loc && typeof loc.origin === 'string' && /^https?:/.test(loc.origin)) ? loc.origin : '';
-  const sameOriginHost = host.includes('sequentiatestnet.com') || host.includes('sequentia.io') || host === 'localhost' || host === '127.0.0.1';
-  const base = (override && override.base)
-    || (sameOriginHost && origin ? origin : (isTestnet ? 'https://sequentiatestnet.com' : (origin || 'https://sequentia.io')));
+export function detectNetwork(loc = globalThis.location, override = globalThis.SEQ_NET_CONFIG, storage = globalThis.localStorage) {
+  const endpoints = resolveEndpoints({ loc, netOverride: override, storage });
+  const isTestnet = endpoints.isTestnet;
+  const overrideBase = override && override.base ? validateEndpointUrl(override.base) : null;
+  const base = overrideBase || endpoints.relays[0] || '';
   // Never attach the testnet policy asset hex to mainnet SEQ.
   const policyHexVal = (override && 'policyHex' in override)
     ? override.policyHex
@@ -36,6 +41,7 @@ export function detectNetwork(loc = globalThis.location, override = globalThis.S
   return Object.freeze({
     isTestnet,
     base,
+    endpoints,
     policyHex: policyHexVal,
     policyTicker: (override && override.policyTicker) || (isTestnet ? 'tSEQ' : 'SEQ'),
     policyName: (override && override.policyName) || 'Sequence',
@@ -43,17 +49,39 @@ export function detectNetwork(loc = globalThis.location, override = globalThis.S
     networkLabel: (override && override.networkLabel) || (isTestnet ? 'Sequentia testnet' : 'Sequentia'),
     explorerUrl: (override && override.explorerUrl) || '/explorer/',
     faucetUrl: (override && 'faucetUrl' in override) ? override.faucetUrl : (isTestnet ? '/faucet' : null),
-    downloadsUrl: (override && override.downloadsUrl) || (base + '/download/'),
+    // Pin wallet download links unconditionally to canonical per-network constants.
+    downloadsUrl: isTestnet ? TESTNET_DOWNLOADS_URL : MAINNET_DOWNLOADS_URL,
   });
 }
 
-export const NET = detectNetwork();
-export const BASE = NET.base;
-
-const POLICY_HEX = NET.policyHex;
-
 let REGISTRY = {};
 let PRICES = {};
+let metaGeneration = 0;
+
+let activeNet = detectNetwork();
+let activeIsTestnet = activeNet.isTestnet;
+
+onEndpointsChange(() => {
+  const nextNet = detectNetwork();
+  const switchedNetwork = nextNet.isTestnet !== activeIsTestnet;
+  activeNet = nextNet;
+  activeIsTestnet = nextNet.isTestnet;
+  if (switchedNetwork) {
+    // Never carry over cached verified registry assets or prices across a network switch.
+    metaGeneration += 1;
+    REGISTRY = {};
+    PRICES = {};
+    if (typeof globalThis.fetch === 'function') {
+      loadMeta({ endpoints: nextNet.endpoints }).catch(() => {});
+    }
+  }
+});
+
+export const NET = activeNet;
+export const BASE = NET.base;
+
+export function currentNetwork() { return activeNet; }
+export function currentEndpoints() { return resolveEndpoints(); }
 
 export function parseRegistry(idx) {
   const m = {};
@@ -75,19 +103,37 @@ export function setRegistryForTest(reg, prices) {
   if (prices) PRICES = { ...prices };
 }
 
-export async function loadMeta() {
+export async function loadMeta({
+  endpoints = resolveEndpoints(),
+  fetchFn = globalThis.fetch,
+} = {}) {
+  const nextNet = detectNetwork();
+  if (nextNet.isTestnet !== activeIsTestnet) {
+    REGISTRY = {};
+    PRICES = {};
+  }
+  activeNet = nextNet;
+  activeIsTestnet = nextNet.isTestnet;
+  const gen = ++metaGeneration;
+  const reqIsTestnet = activeNet.isTestnet;
+  const relays = endpoints.relays || [];
+  if (!relays.length) return;
   await Promise.allSettled([
-    fetch(BASE + '/registry/index.minimal.json', { cache: 'no-store' }).then((r) => r.json()).then((idx) => {
-      REGISTRY = parseRegistry(idx);
-    }),
-    fetch(BASE + '/prices', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
-      const m = {};
-      for (const [t, v] of Object.entries(d)) {
-        const p = (v && typeof v === 'object') ? v.price : v;
-        if (p > 0) m[String(t).toUpperCase()] = p;
-      }
-      PRICES = m;
-    }),
+    fetchJsonFromEndpoints(relays, '/registry/index.minimal.json', { cache: 'no-store' }, fetchFn)
+      .then((idx) => {
+        if (gen !== metaGeneration || reqIsTestnet !== activeNet.isTestnet) return;
+        REGISTRY = parseRegistry(idx);
+      }),
+    fetchJsonFromEndpoints(relays, '/prices', { cache: 'no-store' }, fetchFn)
+      .then((d) => {
+        if (gen !== metaGeneration || reqIsTestnet !== activeNet.isTestnet) return;
+        const m = {};
+        for (const [t, v] of Object.entries(d || {})) {
+          const p = (v && typeof v === 'object') ? v.price : v;
+          if (p > 0) m[String(t).toUpperCase()] = p;
+        }
+        PRICES = m;
+      }),
   ]);
 }
 
@@ -97,9 +143,10 @@ export function isAssetId(s) {
 
 export function assetMeta(hex) {
   if (!hex) return { ticker: '?', name: '', precision: 8, domain: '', verified: false, supervised: false, known: false };
-  if (hex === 'BTC') return { ticker: 'BTC', name: NET.btcName, precision: 8, domain: 'bitcoin.org', verified: true, supervised: false, known: true };
+  if (hex === 'BTC') return { ticker: 'BTC', name: activeNet.btcName, precision: 8, domain: 'bitcoin.org', verified: true, supervised: false, known: true };
   const lc = String(hex).toLowerCase();
-  if (POLICY_HEX && lc === POLICY_HEX) return { ticker: NET.policyTicker, name: NET.policyName, precision: 8, domain: 'sequentia.io', verified: true, supervised: false, known: true };
+  const pHex = activeNet.policyHex;
+  if (pHex && lc === pHex) return { ticker: activeNet.policyTicker, name: activeNet.policyName, precision: 8, domain: 'sequentia.io', verified: true, supervised: false, known: true };
   return REGISTRY[lc] || { ticker: lc.slice(0, 6) + '…', name: 'Unverified ' + lc.slice(0, 10) + '…', precision: 8, domain: '', verified: false, supervised: false, known: false };
 }
 
@@ -107,19 +154,20 @@ export function isAssetVerified(hex) {
   if (!hex) return false;
   if (hex === 'BTC') return true;
   const lc = String(hex).toLowerCase();
-  if (POLICY_HEX && lc === POLICY_HEX) return true;
+  if (activeNet.policyHex && lc === activeNet.policyHex) return true;
   const r = REGISTRY[lc];
   return !!(r && r.verified);
 }
 
-export function policyHex() { return POLICY_HEX; }
+export function policyHex() { return activeNet.policyHex; }
 
 export function assetByTicker(ticker, domain = 'sequentia.io') {
   if (!ticker) return null;
   const t = String(ticker).trim();
   if (t.toUpperCase() === 'BTC') return 'BTC';
-  if (POLICY_HEX && (t.toUpperCase() === NET.policyTicker.toUpperCase() || t.toUpperCase() === 'SEQ' || t.toUpperCase() === 'TSEQ')) {
-    if (!domain || domain === 'sequentia.io') return POLICY_HEX;
+  const pHex = activeNet.policyHex;
+  if (pHex && (t.toUpperCase() === activeNet.policyTicker.toUpperCase() || t.toUpperCase() === 'SEQ' || t.toUpperCase() === 'TSEQ')) {
+    if (!domain || domain === 'sequentia.io') return pHex;
   }
   for (const [id, m] of Object.entries(REGISTRY)) {
     if (!m.verified) continue;
@@ -136,7 +184,8 @@ export function resolveAssetToken(token) {
   if (t.toUpperCase() === 'BTC') return 'BTC';
   if (isAssetId(t)) return t.toLowerCase();
   const up = t.toUpperCase();
-  if (POLICY_HEX && (up === NET.policyTicker.toUpperCase() || up === 'SEQ' || up === 'TSEQ')) return POLICY_HEX;
+  const pHex = activeNet.policyHex;
+  if (pHex && (up === activeNet.policyTicker.toUpperCase() || up === 'SEQ' || up === 'TSEQ')) return pHex;
   let verifiedOther = null, verifiedCi = null;
   for (const [id, m] of Object.entries(REGISTRY)) {
     if (!m.verified) continue;
@@ -161,7 +210,7 @@ export function assetUrlToken(hex) {
   if (!hex) return '';
   if (hex === 'BTC') return 'BTC';
   const lc = String(hex).toLowerCase();
-  if (POLICY_HEX && lc === POLICY_HEX) return NET.policyTicker;
+  if (activeNet.policyHex && lc === activeNet.policyHex) return activeNet.policyTicker;
   const m = REGISTRY[lc];
   if (!m || !m.verified || !m.ticker || m.ticker.includes('-')) return lc;
   if (resolveAssetToken(m.ticker) !== lc) return lc;
@@ -177,7 +226,7 @@ export function formatPairParam(base, quote) {
 export function assetSupervised(hex) {
   if (!hex || hex === 'BTC') return false;
   const lc = String(hex).toLowerCase();
-  if (POLICY_HEX && lc === POLICY_HEX) return false;
+  if (activeNet.policyHex && lc === activeNet.policyHex) return false;
   const r = REGISTRY[lc];
   return !!(r && r.supervised);
 }
@@ -207,7 +256,8 @@ export function fmtPrice(p) {
 export function priceUsd(hex) {
   if (!isAssetVerified(hex)) return null;
   const lc = String(hex || '').toLowerCase();
-  const t = hex === 'BTC' ? 'BTC' : (POLICY_HEX && lc === POLICY_HEX ? 'SEQ' : assetMeta(hex).ticker);
+  const pHex = activeNet.policyHex;
+  const t = hex === 'BTC' ? 'BTC' : (pHex && lc === pHex ? 'SEQ' : assetMeta(hex).ticker);
   const up = String(t).toUpperCase();
   const p = PRICES[up] || (up === 'BTC' ? PRICES.TBTC : (up === 'TSEQ' ? PRICES.SEQ : null));
   return p > 0 ? p : null;

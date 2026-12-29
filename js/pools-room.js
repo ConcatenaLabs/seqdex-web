@@ -9,7 +9,8 @@
 // (`getWalletMode`, then `modeChanged`); in user mode nothing of it is drawn.
 import { initChrome, footer, $, el } from '../shared/app.js';
 import { assetMeta, fmtAtoms } from '../shared/meta.js';
-import { MOUNTS, markets, orderbook } from '../shared/book.js';
+import { markets, orderbook, relayGetJSON } from '../shared/book.js';
+import { onEndpointsChange } from '../shared/endpoints.js';
 import { poolsOf, roundsOf } from '../shared/pool-room.js';
 import * as P from '../shared/provider.js';
 
@@ -60,7 +61,7 @@ async function draw() {
   document.title = 'Pools · SeqDEX';
   const [offers, rounds] = await Promise.all([
     allPoolOffers().catch(() => null),
-    fetch(MOUNTS.chain + '/v1/rounds?limit=50', { cache: 'no-store' }).then((r) => r.json()).then((j) => j.rounds || []).catch(() => null),
+    relayGetJSON('chain', '/v1/rounds?limit=50').then((j) => (j && j.rounds) || []).catch(() => null),
   ]);
   room.textContent = '';
   const rules = el('div', 'rules');
@@ -112,4 +113,5 @@ async function apply(mode) {
 P.onProvider(() => {
   P.onEvent('modeChanged', (d) => apply(d && d.mode));
 });
+onEndpointsChange(() => { if (S.mode === 'developer') draw().catch(() => {}); });
 await apply(await readMode());
