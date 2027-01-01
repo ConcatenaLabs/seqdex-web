@@ -52,7 +52,8 @@ export function allocationSlices(rows, total) {
 // unit tests): the credit that pays fees on trades in `asset`, free and held by swaps under way.
 export function parseFeeCredit(j, asset) {
   const atoms = (v) => { if (typeof v !== 'string' || !/^\d{1,32}$/.test(v)) throw new Error('not an amount'); return BigInt(v); };
-  if (!j || String(j.asset).toLowerCase() !== asset.toLowerCase()) throw new Error('not the credit asked for');
+  if (!j || typeof j.asset !== 'string' || j.asset.toLowerCase() !== asset.toLowerCase()) throw new Error('not the credit asked for');
+  if (typeof j.creditAsset !== 'string' || !/^[0-9a-f]{64}$/i.test(j.creditAsset)) throw new Error('not a credit asset');
   return { available: atoms(j.availableAtoms), locked: atoms(j.lockedAtoms) };
 }
 

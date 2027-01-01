@@ -21,6 +21,8 @@ test('an account is empty only while every part of it is', () => {
     { collateral: [{ market_id: 3, balance: '0', init_bps: 0, maint_bps: 0 }] }, { positions: [ETH] }]) {
     assert.equal(isEmptyAccount(parseAccount(answer(more))), false, JSON.stringify(more));
   }
+  const withOrder = { ...parseAccount(answer()), orders: [{ id: 'ord-1' }] };
+  assert.equal(isEmptyAccount(withOrder), false);
 });
 
 test('open for no account or an empty one, adjust for an active one, and nothing on any doubt', () => {
@@ -66,6 +68,7 @@ test('an open account moves margin in the asset it settles in, bridged or not', 
 test('the wallet\'s balance is known or null, never guessed', () => {
   const account = { address: 'a' };
   assert.equal(walletAtoms({ account, spendable: { x: '7' }, held: { x: '9' } }, 'x'), 7n);
+  assert.equal(walletAtoms({ account, spendable: {}, held: { x: '9' } }, 'x'), 0n);
   assert.equal(walletAtoms({ account, spendable: null, held: { x: '9' } }, 'x'), 9n);
   assert.equal(walletAtoms({ account, spendable: null, held: { BTC: '9' } }, 'x'), 0n);
   for (const s of [{ account: null, held: { x: '9' } }, { account, held: {} }, { account, held: { x: '9' }, balancesError: 'locked' }, { account, held: { x: '1.5' } }]) assert.equal(walletAtoms(s, 'x'), null);
@@ -114,5 +117,6 @@ test('a fee credit is read whole or not at all', () => {
   const good = { asset: 'BTC', creditAsset: id('c7'), availableAtoms: '12', lockedAtoms: '0' };
   assert.deepEqual(parseFeeCredit(good, 'BTC'), { available: 12n, locked: 0n });
   assert.deepEqual(parseFeeCredit({ ...good, asset: id('AB') }, id('ab')), { available: 12n, locked: 0n });
-  for (const j of [null, {}, { ...good, asset: id('ab') }, { ...good, availableAtoms: '-1' }, { ...good, availableAtoms: 12 }, { ...good, lockedAtoms: '1.5' }, { ...good, lockedAtoms: undefined }]) assert.throws(() => parseFeeCredit(j, 'BTC'));
+  for (const j of [null, {}, { ...good, asset: ['BTC'] }, { ...good, asset: id('ab') }, { ...good, creditAsset: undefined },
+    { ...good, creditAsset: 'bad' }, { ...good, availableAtoms: '-1' }, { ...good, availableAtoms: 12 }, { ...good, lockedAtoms: '1.5' }, { ...good, lockedAtoms: undefined }]) assert.throws(() => parseFeeCredit(j, 'BTC'));
 });

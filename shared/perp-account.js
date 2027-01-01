@@ -10,9 +10,9 @@ import { portfolioHealth, formatFixed } from './perp-math.js';
 // The most one deposit or withdrawal may name, as the wallet's contract has it.
 export const MAX_MARGIN_ATOMS = 400_000_000n * 100_000_000n;
 
-// An account the wallet answers for and that nothing was ever put into.
+// An account the wallet answers for and that nothing was ever put into and no order rests on.
 export const isEmptyAccount = (a) => a.settleBalance === 0n && a.realizedPnl === 0n && a.btcPledge == null
-  && a.aux.length === 0 && a.positions.length === 0;
+  && a.aux.length === 0 && a.positions.length === 0 && (!a.orders || a.orders.length === 0);
 
 // What the page offers: 'open', 'adjust' or null. `kind` is how the account was read ('none',
 // 'unserved', 'unread', 'unopened' or 'ready'); only an answer of the wallet leads to an offer.
@@ -30,9 +30,14 @@ export function marginAssets(assets, data) {
 }
 
 // The atoms of `asset` the wallet can pay with, or null while its balances are not known.
+// An explicit empty `spendable` object means a read snapshot with nothing spendable (0n).
 export function walletAtoms({ account, balancesError, spendable, held }, asset) {
-  const all = spendable || held || {};
-  if (!account || balancesError || !Object.keys(all).length) return null;
+  if (!account || balancesError) return null;
+  if (spendable && typeof spendable === 'object' && !Array.isArray(spendable)) {
+    try { return BigInt(spendable[asset] ?? 0); } catch { return null; }
+  }
+  const all = held || {};
+  if (!Object.keys(all).length) return null;
   try { return BigInt(all[asset] ?? 0); } catch { return null; }
 }
 

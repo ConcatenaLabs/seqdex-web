@@ -824,9 +824,15 @@ export function mountPerpetuals(root, life) {
     const input = amount.querySelector('input');
     const pick = el('select'), pickField = el('label', 't-fld');
     pick.id = pickField.htmlFor = 'marginAsset';
-    for (const a of assets()) { const o = el('option', null, a.domain ? `${a.ticker} · ${a.domain}` : a.ticker); o.value = a.id; pick.appendChild(o); }
-    pick.disabled = !pick.options.length;
-    if (pick.disabled) pick.appendChild(el('option', null, 'None available'));
+    const syncOptions = () => {
+      const list = assets(), prev = pick.value;
+      pick.textContent = '';
+      for (const a of list) { const o = el('option', null, a.domain ? `${a.ticker} · ${a.domain}` : a.ticker); o.value = a.id; pick.appendChild(o); }
+      pick.disabled = !list.length;
+      if (pick.disabled) pick.appendChild(el('option', null, 'None available'));
+      else if (list.some((a) => a.id === prev)) pick.value = prev;
+    };
+    syncOptions();
     pickField.append(el('span', 'k t-k', 'Asset'), pick);
     const est = div('t-est', 'marginEstimate'), note = el('p', 'cm-sub');
     const send = button('t-btn cm-primary', 'Request in wallet', 'marginGo'), cancel = button('t-btn', 'Cancel', 'marginCancel', () => close());
@@ -861,7 +867,7 @@ export function mountPerpetuals(root, life) {
       close();
       const what = `${formatFixed(plan.amount, asset.precision)} ${asset.ticker}`;
       ask(plan.method, plan.params, (r) => {
-        if (!/^[0-9a-f]{64}$/i.test(r.txid)) throw new Error('The wallet did not say whether this went through. Check your wallet before you try again');
+        if (typeof r?.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(r.txid)) throw new Error('The wallet did not say whether this went through. Check your wallet before you try again');
         return opening ? `Your account is being opened with ${what}.` : plan.params.direction === 'withdraw' ? `${what} is on its way to your wallet.` : `${what} is being added to your margin.`;
       }).then((r) => { if (r && life.alive) refresh(); });
     };
@@ -872,7 +878,7 @@ export function mountPerpetuals(root, life) {
       div('cm-actions', null, send, cancel),
     ], input.disabled ? cancel : input, () => { marginDialog = null; });
     // What it asks for is of one account in one state: once that is another, it is out of date.
-    marginDialog = { sync() { if (marginOffer() === action && key === accountKey()) paint(); else close(); } };
+    marginDialog = { sync() { if (marginOffer() === action && key === accountKey()) { syncOptions(); paint(); } else close(); } };
   }
 
   // ---- positions and open orders ----
