@@ -3,9 +3,10 @@
 // - Connected: 4 KPI cards (Total Value, Available, In Open Orders, Arriving),
 //   Top-5 + Other allocation rollup, Available/In-Orders/Arriving table with
 //   "Hide small balances (< $1)" toggle, deepest-liquid-market Trade routing,
-//   and Orders/Trades/History blotter with Export CSV.
-import { $, el, openConnectModal } from '../shared/app.js';
-import { assetMeta, assetByTicker, usdFor, priceUsd, currentNetwork } from '../shared/meta.js';
+//   and Orders/Trades/History blotter with Export CSV. In the developer view, a wallet that
+//   keeps prepaid fee credit adds one card of it.
+import { $, el, developerView, openConnectModal } from '../shared/app.js';
+import { assetMeta, assetByTicker, isAssetVerified, policyHex, usdFor, priceUsd, currentNetwork } from '../shared/meta.js';
 import { onEndpointsChange } from '../shared/endpoints.js';
 import * as P from '../shared/provider.js';
 import { deepestMarketFor } from '../shared/tickers.js';
@@ -45,6 +46,15 @@ export function allocationSlices(rows, total) {
     });
   }
   return top5;
+}
+
+// The wallet's answer to `getFeeCreditStatus({ asset })`, read whole or not at all (exported for
+// unit tests): the credit that pays fees on trades in `asset`, free and held by swaps under way.
+export function parseFeeCredit(j, asset) {
+  const atoms = (v) => { if (typeof v !== 'string' || !/^\d{1,32}$/.test(v)) throw new Error('not an amount'); return BigInt(v); };
+  if (!j || typeof j.asset !== 'string' || j.asset.toLowerCase() !== asset.toLowerCase()) throw new Error('not the credit asked for');
+  if (typeof j.creditAsset !== 'string' || !/^[0-9a-f]{64}$/i.test(j.creditAsset)) throw new Error('not a credit asset');
+  return { available: atoms(j.availableAtoms), locked: atoms(j.lockedAtoms) };
 }
 
 export function mountPortfolio(root, life) {
@@ -123,7 +133,7 @@ export function mountPortfolio(root, life) {
     root.appendChild(allocCard);
 
     // Assets table card
-    const assetsCard = el('div', 't-card');
+    const assetsCard = el('div', 't-card'); assetsCard.id = 'pfAssetsCard';
     const aHead = el('div', 't-pf-assets-head');
     aHead.appendChild(el('h2', null, 'Assets'));
     const hideLbl = el('label', 't-opt t-mkt-only');
@@ -327,6 +337,68 @@ export function mountPortfolio(root, life) {
     drawTab();
   }
 
+  // ---- the fee credit, in the developer view of a wallet that keeps it; else not on the page ----
+  const credit = { asset: 'BTC', reads: 0, key: null };
+  const creditKey = () => { const a = P.account(); return a && a.address ? P.activeConnector().id + ':' + a.address + ':' + credit.asset : null; };
+  function buildCreditCard() {
+    const card = el('div', 't-card t-pf-credit-card'); card.id = 'pfCredit';
+    const head = el('div', 't-pf-assets-head');
+    head.appendChild(el('h2', null, 'Fee credit'));
+    const lbl = el('label', 't-opt', 'For trades in');
+    const pick = el('select'); pick.id = 'pfCreditAsset';
+    pick.onchange = () => { credit.asset = pick.value; drawCredit(); };
+    lbl.appendChild(pick);
+    head.appendChild(lbl);
+    card.appendChild(head);
+    const figures = el('div', 't-pf-credit'); figures.id = 'pfCreditFigures';
+    for (const [label, id] of [['Available', 'pfCreditAvail'], ['Locked', 'pfCreditLocked']]) {
+      const row = el('div');
+      row.appendChild(el('span', 't-k', label));
+      const v = el('span', 'num'); v.id = id;
+      row.appendChild(v);
+      figures.appendChild(row);
+    }
+    card.appendChild(figures);
+    const note = el('p', 't-empty'); note.id = 'pfCreditNote';
+    card.appendChild(note);
+    $('pfAssetsCard').after(card);
+  }
+  // Bitcoin, the Sequence token and every verified asset held; drawn again only when they change.
+  function fillCreditAssets() {
+    const pick = $('pfCreditAsset');
+    const held = [...Object.keys(state.held || {}), ...Object.keys(state.arriving || {})].filter((h) => h !== 'BTC' && isAssetVerified(h));
+    const ids = [...new Set(['BTC', policyHex(), credit.asset, ...held.sort((a, b) => tk(a).localeCompare(tk(b)))].filter(Boolean))];
+    if (ids.join() !== [...pick.options].map((o) => o.value).join()) {
+      pick.textContent = '';
+      for (const h of ids) { const o = el('option', null, tk(h)); o.value = h; pick.appendChild(o); }
+    }
+    pick.value = credit.asset;
+  }
+  async function drawCredit() {
+    const mine = ++credit.reads, asset = credit.asset;
+    const wanted = () => life.alive && mine === credit.reads && !!creditKey() && developerView(state.mode);
+    const drop = () => { if ($('pfCredit')) $('pfCredit').remove(); credit.key = null; };
+    if (!wanted()) { drop(); return; }
+    const served = await P.supports('getFeeCreditStatus');
+    if (!life.alive || mine !== credit.reads) return;
+    if (!served || !wanted()) { drop(); return; }
+    if (!$('pfCredit')) buildCreditCard();
+    fillCreditAssets();
+    const show = (note, c = null) => {
+      $('pfCreditNote').hidden = !note; $('pfCreditNote').textContent = note;
+      $('pfCreditFigures').hidden = !!note;
+      for (const [id, v] of [['pfCreditAvail', c && c.available], ['pfCreditLocked', c && c.locked]]) $(id).textContent = c ? units(v.toString(), asset) + ' ' + tk(asset) : '';
+    };
+    // Figures on the page stay there while the same account's are read again.
+    const key = creditKey();
+    if (credit.key !== key) { credit.key = key; show('Reading your fee credit…'); }
+    let read = null;
+    try { read = parseFeeCredit(await P.request('getFeeCreditStatus', { asset }), asset); } catch { /* said on the card */ }
+    if (!life.alive || mine !== credit.reads) return;
+    if (!wanted() || key !== creditKey()) { drop(); return; }
+    if (read) show('', read); else show('Your fee credit could not be read from the wallet.');
+  }
+
   function render() {
     const connected = !!P.account();
     if (connected !== renderedConnected) {
@@ -335,6 +407,7 @@ export function mountPortfolio(root, life) {
       else renderDisconnected();
     }
     if (connected) drawConnected();
+    drawCredit();
   }
 
   life.add(subscribe(render));

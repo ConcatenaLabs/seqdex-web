@@ -2,12 +2,13 @@
 // over the 25 markets of shared/perp-catalog.js, each priced in US dollars or, all but BTC, in
 // BTC. The relay's figures and the wallet's account are read by shared/perp-feed.js; every fee,
 // hedge, quote and margin figure is counted in whole numbers by shared/perp-math.js. The wallet
-// keeps the account and the keys: an order, a pledge and an exit are requests it asks
-// its owner about.
+// keeps the account and the keys: opening it, moving its margin, an order, a pledge and an exit
+// are requests it asks its owner about.
 import { $, el, openConnectModal } from '../shared/app.js';
 import { statusLine } from '../shared/status-line.js';
 import { onEndpointsChange } from '../shared/endpoints.js';
 import { amountAtoms, priceAtoms } from '../shared/market-book.js';
+import { settlementAssets } from '../shared/meta.js';
 import * as P from '../shared/provider.js';
 import * as LW from '../shared/vendor/lightweight-charts/lightweight-charts.standalone.production.mjs';
 import { createPriceChart, INTERVALS, intervalOf } from '../shared/chart.js';
@@ -20,8 +21,9 @@ import {
   collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed, toNumber,
 } from '../shared/perp-math.js';
 import { fetchFeeds, fetchBook, fetchCandles, fetchTrades, parseAccount } from '../shared/perp-feed.js';
+import { marginAction, marginAssets, walletAtoms, planMargin } from '../shared/perp-account.js';
 import { fmtPrice } from './tickers-panel.js';
-import { subscribe, state } from './store.js';
+import { subscribe, state, refresh } from './store.js';
 import { go } from './nav.js';
 
 const POLL_MS = 10_000;
@@ -191,8 +193,9 @@ export function mountPerpetuals(root, life) {
   let feeds = null, feedError = false;
   let books = null, bookError = false;   // { base, btc, shown }: `shown` is the book on the page
   let candles = [], trades = { base: [], btc: [] };
-  // The wallet's account: `kind` is 'none', 'unserved', 'unread' or 'ready'.
-  let acct = { kind: 'none', key: null, data: null };
+  // The wallet's account: `kind` is 'none', 'unserved', 'unread', 'unopened' or 'ready', and
+  // `offer` what can be done about its margin ('open', 'adjust' or null).
+  let acct = { kind: 'none', key: null, data: null, offer: null };
   let reads = 0, feedReads = 0, acctReads = 0;
   let intervalKey = intervalOf(kept.get(INT_KEY, '1H')).key, chartType = kept.get(TYPE_KEY, 'candles') === 'line' ? 'line' : 'candles';
   let side = 'buy', type = 'market', leverage = 5, busy = false, blotterTab = 'positions';
@@ -202,12 +205,13 @@ export function mountPerpetuals(root, life) {
   const label = (market, unit = cur.pricedIn) => `${market.base}/${unit}`;
   const accountKey = () => { const a = P.account(); return a && a.address ? P.activeConnector().id + ':' + a.address : null; };
   const ready = () => acct.kind === 'ready' && acct.key === accountKey();
+  const marginOffer = () => (acct.key && acct.key === accountKey() ? acct.offer : null);
   // Why there is no account to show; null while there is one.
   const noAccount = () => {
     const key = accountKey();
     if (!key) return 'Connect a wallet to see your margin.';
     if (acct.key !== key) return 'Reading your account…';
-    return { unserved: NOT_SERVED, unread: 'Your account could not be read from the wallet.' }[acct.kind] || null;
+    return { unserved: NOT_SERVED, unread: 'Your account could not be read from the wallet.', unopened: 'You have no perpetuals account yet.' }[acct.kind] || null;
   };
   const btcMark = () => (feeds && feeds[BTC_MARKET] ? feeds[BTC_MARKET].mark : null);
 
@@ -426,17 +430,23 @@ export function mountPerpetuals(root, life) {
   }
   async function refreshAccount() {
     const mine = ++acctReads, key = accountKey();
-    let next = { kind: 'none', key, data: null };
+    let next = { kind: 'none', key, data: null, offer: null };
     if (key) {
       if (!(await P.supports('getPerpAccount'))) next.kind = 'unserved';
       else {
-        try { next = { kind: 'ready', key, data: parseAccount(await P.request('getPerpAccount')) }; }
-        catch { next.kind = 'unread'; }
+        try {
+          // No account is an answer of its own; anything else that does not read is a failed read.
+          const answer = await P.request('getPerpAccount');
+          Object.assign(next, answer === null ? { kind: 'unopened' } : { kind: 'ready', data: parseAccount(answer) });
+        } catch { next.kind = 'unread'; }
+        const [canOpen, canSplice] = await Promise.all([P.supports('openPerpAccount'), P.supports('splicePerpAccount')]);
+        next.offer = marginAction(next, { canOpen, canSplice });
       }
     }
     if (!life.alive || mine !== acctReads || key !== accountKey()) return;
     acct = next;
     paintTicket(); paintBlotter();
+    if (marginDialog) marginDialog.sync();
   }
 
   // ---- the order ticket ----
@@ -466,7 +476,7 @@ export function mountPerpetuals(root, life) {
     div('pp-health', 'healthBox'), sides, types, limitField, field('fSize', 'Size', 'fSizeUnit', 'fSizeHint'), pcts,
     div('pp-lev-top', null, el('span', 't-k', 'Leverage'), levValue), div('t-pcts pp-lev', 'levTabs'),
     reduce, div('t-est', 'fEstimate'), button('t-go connect', 'Connect Wallet to Trade', 'fGo', () => (accountKey() ? submit() : openConnectModal())), say,
-    div('pp-acct', null, button('t-btn', 'Pledge BTC', 'pledgeBtn', () => openPledge()), button('t-btn', 'Exit to wallet', 'exitBtn', () => exit())),
+    div('pp-acct', null, button('t-btn pp-wide', 'Open account', 'marginBtn', () => openMargin()), button('t-btn', 'Pledge BTC', 'pledgeBtn', () => openPledge()), button('t-btn', 'Exit to wallet', 'exitBtn', () => exit())),
     el('p', 't-small', 'Exit closes your account without anyone else\'s approval. It completes after a waiting period, once the markets you hold positions in are open.'),
   );
   function setSide(s) { if (busy) return; side = s; paintTicket(); }
@@ -668,6 +678,10 @@ export function mountPerpetuals(root, life) {
     btn.className = 't-go ' + (key ? side : 'connect');
     btn.textContent = !key ? 'Connect Wallet to Trade' : `${buy ? 'Buy' : 'Sell'} ${q ? sizeText(q.filled, m) : m.base}`;
     btn.disabled = !!key && (busy || !p || !!blocked);
+    const offer = marginOffer();
+    $('marginBtn').hidden = !offer;
+    $('marginBtn').textContent = offer === 'adjust' ? 'Adjust margin' : 'Open account';
+    $('marginBtn').disabled = busy;
     $('exitBtn').disabled = busy || !ready();
     $('exitBtn').title = noAccount() || '';
     status.paint();
@@ -709,27 +723,53 @@ export function mountPerpetuals(root, life) {
     if (!busy && ready()) ask('exitPerpAccount', {}, () => 'Exit started. Your wallet shows when your funds are back.');
   }
 
-  // ---- pledging bitcoin as collateral ----
-  let closePledge = null;
-  life.add(() => { if (closePledge) closePledge(); });
-  function openPledge() {
-    if (closePledge || busy) return;
+  // ---- the dialogs, one at a time ----
+  let closeDialog = null;
+  life.add(() => { if (closeDialog) closeDialog(); });
+  // Puts `content` in a dialog on the page and returns what closes it, by which the focus goes
+  // back to where it was.
+  function showDialog(id, title, content, focus, onclose = () => {}) {
     const back = document.activeElement;
-    const modal = div('cm-backdrop', 'pledgeModal'), dialog = div('cm-dialog'), body = div('cm-body');
-    modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true'); modal.setAttribute('aria-label', 'Pledge BTC as collateral');
+    const modal = div('cm-backdrop', id), dialog = div('cm-dialog');
+    modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true'); modal.setAttribute('aria-label', title);
     const shutBtn = button('cm-close', '✕', null, () => close()); shutBtn.setAttribute('aria-label', 'Close');
-    dialog.append(div('cm-head', null, el('h2', null, 'Pledge BTC as collateral'), shutBtn), body);
+    dialog.append(div('cm-head', null, el('h2', null, title), shutBtn), div('cm-body', null, ...content));
     modal.appendChild(dialog);
+    const onKey = (e) => {
+      if (e.key === 'Escape') { close(); return; }
+      if (e.key !== 'Tab') return;
+      // The keyboard stays in the dialog while it is open.
+      const stops = [...dialog.querySelectorAll('button, input, select')].filter((x) => !x.disabled), i = stops.indexOf(document.activeElement);
+      if (e.shiftKey ? i <= 0 : i === stops.length - 1) { e.preventDefault(); stops[e.shiftKey ? stops.length - 1 : 0].focus(); }
+    };
+    function close() {
+      closeDialog = null;
+      document.removeEventListener('keydown', onKey);
+      modal.remove();
+      onclose();
+      if (back && back.isConnected) back.focus();
+    }
+    closeDialog = close;
+    modal.onclick = (e) => { if (e.target === modal) close(); };
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(modal);
+    focus.focus();
+    return close;
+  }
+
+  // ---- pledging bitcoin as collateral ----
+  function openPledge() {
+    if (closeDialog || busy) return;
     const amount = field('pledgeAmount', 'Amount', 'pledgeUnit', 'pledgeHave');
     const est = div('t-est', 'pledgeEstimate');
     const send = button('t-btn cm-primary', 'Request in wallet', 'pledgeGo');
     const cancel = button('t-btn', 'Cancel', 'pledgeCancel', () => close());
-    body.append(
+    const content = [
       el('p', 'cm-sub', 'Your bitcoin stays on Bitcoin: no bridge, and nobody holds it for you. It can be taken only to cover losses on your positions.'),
       amount, est,
       el('p', 't-small', 'It counts as margin for about 23 days. You get it back when your account is settled, or by yourself after about 30 days. Your wallet shows the exact terms before you sign.'),
       div('cm-actions', null, send, cancel),
-    );
+    ];
     const input = amount.querySelector('input');
     amount.querySelector('small').textContent = 'BTC';
     const have = () => { try { const b = state.spendable || state.held; return state.account && b.BTC != null ? BigInt(b.BTC) : null; } catch { return null; } };
@@ -761,20 +801,6 @@ export function mountPerpetuals(root, life) {
       send.disabled = !!accountKey() && (stop !== null);
     };
     input.oninput = paint;
-    const onKey = (e) => {
-      if (e.key === 'Escape') { close(); return; }
-      if (e.key !== 'Tab') return;
-      // The keyboard stays in the dialog while it is open.
-      const stops = [...dialog.querySelectorAll('button, input')].filter((x) => !x.disabled), i = stops.indexOf(document.activeElement);
-      if (e.shiftKey ? i <= 0 : i === stops.length - 1) { e.preventDefault(); stops[e.shiftKey ? stops.length - 1 : 0].focus(); }
-    };
-    function close() {
-      closePledge = null;
-      document.removeEventListener('keydown', onKey);
-      modal.remove();
-      if (back && back.isConnected) back.focus();
-    }
-    closePledge = close;
     send.onclick = () => {
       if (!accountKey()) { close(); openConnectModal(); return; }
       const { sats, why } = read();
@@ -782,11 +808,85 @@ export function mountPerpetuals(root, life) {
       close();
       ask('pledgePerpBtc', { sats: sats.toString() }, () => `${btcAmount(sats)} is being pledged. It counts as margin once Bitcoin confirms it.`);
     };
-    modal.onclick = (e) => { if (e.target === modal) close(); };
-    document.addEventListener('keydown', onKey);
-    document.body.appendChild(modal);
     paint();
-    input.focus();
+    const close = showDialog('pledgeModal', 'Pledge BTC as collateral', content, input);
+  }
+
+  // ---- opening the account, and moving margin into it or out of it ----
+  let marginDialog = null;               // { sync }, while it is on the page
+  function openMargin() {
+    const action = marginOffer(), key = accountKey();
+    if (closeDialog || busy || !action) return;
+    const opening = action === 'open', title = opening ? 'Open account' : 'Adjust margin';
+    let direction = 'deposit';
+    const assets = () => marginAssets(settlementAssets(), acct.data);
+    const amount = field('marginAmount', opening ? 'Initial margin' : 'Amount', 'marginUnit', 'marginHave');
+    const input = amount.querySelector('input');
+    const pick = el('select'), pickField = el('label', 't-fld');
+    pick.id = pickField.htmlFor = 'marginAsset';
+    const syncOptions = (init = false) => {
+      const list = assets(), prev = pick.value;
+      const lost = !init && prev && !list.some((a) => a.id === prev);
+      pick.textContent = '';
+      if (lost) {
+        const choose = el('option', null, 'Select asset');
+        choose.value = '';
+        pick.appendChild(choose);
+        input.value = '';
+      }
+      for (const a of list) { const o = el('option', null, a.domain ? `${a.ticker} · ${a.domain}` : a.ticker); o.value = a.id; pick.appendChild(o); }
+      pick.disabled = !list.length;
+      if (pick.disabled) { pick.textContent = ''; pick.appendChild(el('option', null, 'None available')); }
+      else if (lost) pick.value = '';
+      else if (list.some((a) => a.id === prev)) pick.value = prev;
+    };
+    syncOptions(true);
+    pickField.append(el('span', 'k t-k', 'Asset'), pick);
+    const est = div('t-est', 'marginEstimate'), note = el('p', 'cm-sub');
+    const send = button('t-btn cm-primary', 'Request in wallet', 'marginGo'), cancel = button('t-btn', 'Cancel', 'marginCancel', () => close());
+    const ways = tabs('t-tabs', 'marginWays', 'w', [['deposit', 'Deposit'], ['withdraw', 'Withdraw']], (w) => { direction = w; paint(); });
+    // Read again each time: the registry, the account and the balances may have changed meanwhile.
+    const read = () => {
+      const asset = assets().find((a) => a.id === pick.value) || null;
+      const have = asset && walletAtoms(state, asset.id);
+      return { asset, have, plan: planMargin({ action, direction, asset, text: input.value, have, data: acct.data, feeds: feedError ? null : feeds }) };
+    };
+    function paint() {
+      const { asset, have, plan } = read(), out = direction === 'withdraw';
+      const shown = (atoms) => `${formatFixed(atoms, asset.precision)} ${asset.ticker}`;
+      press(ways, (b) => b.dataset.w === direction);
+      note.textContent = opening ? 'Your deposit is the margin for every position you open. Losses can use all of it.'
+        : out ? 'Less margin brings your positions closer to liquidation.' : 'More margin keeps your positions further from liquidation.';
+      amount.querySelector('small').textContent = asset ? asset.ticker : '';
+      amount.querySelector('em').textContent = !asset ? '' : out ? 'Your account: ' + shown(acct.data.settleBalance) : have == null ? '' : 'Your wallet: ' + shown(have);
+      input.disabled = !asset;
+      est.textContent = '';
+      const line = (k, v, id) => { const s = el('span', null, v); s.id = id; est.appendChild(div(null, null, el('span', null, k), s)); };
+      const now = !opening && !feedError ? healthOf(acct.data) : null;
+      if (now) line('Available margin now', money(now.available), 'marginNow');
+      if (plan.after != null) line(opening ? 'Available margin' : 'Available margin after', money(plan.after), 'marginAfter');
+      if (plan.why) est.appendChild(el('div', 't-est-high', plan.why));
+      send.disabled = !plan.method;
+    }
+    input.oninput = pick.onchange = paint;
+    send.onclick = () => {
+      const { asset, plan } = read();
+      if (!plan.method || marginOffer() !== action || key !== accountKey()) return;
+      close();
+      const what = `${formatFixed(plan.amount, asset.precision)} ${asset.ticker}`;
+      ask(plan.method, plan.params, (r) => {
+        if (typeof r?.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(r.txid)) throw new Error('The wallet did not say whether this went through. Check your wallet before you try again');
+        return opening ? `Your account is being opened with ${what}.` : plan.params.direction === 'withdraw' ? `${what} is on its way to your wallet.` : `${what} is being added to your margin.`;
+      }).then((r) => { if (r && life.alive) refresh(); });
+    };
+    paint();
+    const close = showDialog(opening ? 'openAccountModal' : 'adjustMarginModal', title, [
+      note, ...(opening ? [] : [ways]), pickField, amount, est,
+      el('p', 't-small', 'Your wallet shows the network fee and the exact terms before you approve.'),
+      div('cm-actions', null, send, cancel),
+    ], input.disabled ? cancel : input, () => { marginDialog = null; });
+    // What it asks for is of one account in one state: once that is another, it is out of date.
+    marginDialog = { sync() { if (marginOffer() === action && key === accountKey()) { syncOptions(); paint(); } else close(); } };
   }
 
   // ---- positions and open orders ----

@@ -12,7 +12,8 @@ const RELAY_HOST = 'https://sequentiatestnet.com';
 const LOGO = '/explorer/img/icons/SequentiaTestnet-menu-logo.svg';
 
 export const test = base.extend({
-  // The connected wallet (wallet.mjs), 'user', 'developer' or 'perps'; null leaves the page without a wallet.
+  // The connected wallet (wallet.mjs), 'user', 'developer', 'perps' or one of them changed; null
+  // leaves the page without a wallet.
   wallet: [null, { option: true }],
 
   site: [async ({}, use) => {

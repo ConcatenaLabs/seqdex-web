@@ -87,13 +87,19 @@ default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
   market but BTC itself against BTC: its book, its candles and its order are the market's and
   BTC's put together, and the two fills pay one fee of 2 bps. The badge reads `Session open` or
   `Market closed (collar)`. The ticket carries the account's margin health, `Pledge BTC` and
-  `Exit to wallet`. Every figure that is counted is a `BigInt` (`shared/perp-math.js`); a
+  `Exit to wallet`. Above those, `Open account` shows while the wallet answers that there is no
+  account or one nothing was ever put into, and `Adjust margin` (deposit or withdraw) while there
+  is one; neither shows after a failed read or for a wallet that does not list the method. Both
+  take only the verified USDC, USDT or USDC.e of the registry, with six decimals
+  (`settlementAssets`, `shared/meta.js`); with none there, nothing can be sent. The rules and the
+  requests are in `shared/perp-account.js`. Every figure that is counted is a `BigInt` (`shared/perp-math.js`); a
   float only draws. Its styles are the `.pp-` rules at the end of `shared/terminal.css`.
 - **Portfolio** (`portfolio.html`, `js/portfolio-page.js`): disconnected visitors see a
   single Connect Portfolio hero card; connected visitors see four KPI cards (`Total Value`,
   `Available`, `In Open Orders`, `Arriving`), a Top-5 + `Other` allocation rollup, an
   assets table with `Hide small balances (< $1)` and deepest-liquid-market `Trade` routing,
-  plus orders, trades, and CSV export.
+  plus orders, trades, and CSV export. In the developer view, a wallet that lists
+  `getFeeCreditStatus` adds one card: its fee credit for the asset chosen, available and locked.
 - **Phone.** Compact sticky pair header with `Chart | Order Book | Trades` segmented tabs
   above the fold, available balance above the sticky Buy/Sell bar, and a bottom-sheet
   ticket with a close header.
@@ -431,10 +437,12 @@ land there first, then in `sequentia-connect` for what it serves):
   invoice; the wallet does all of that behind the `dex*` methods, and
   `shared/provider.js` exposes only the methods the site actually calls so
   nothing sensitive can be reached from here by accident.
-- Called by the perpetuals, and in neither the provider's contract nor a wallet yet:
-  `getPerpAccount`, `placePerpOrder`, `cancelPerpOrder`, `pledgePerpBtc` and
-  `exitPerpAccount` (their fields: `shared/perp-feed.js`, `js/perpetuals-page.js`). The
-  page asks for each only of a wallet that lists it, and says so when one does not.
+- In the contract, and served only by a wallet with a backend for them: `getPerpAccount`,
+  `openPerpAccount`, `splicePerpAccount`, `placePerpOrder`, `pledgePerpBtc` and
+  `exitPerpAccount` on the perpetuals (their fields: `shared/perp-feed.js`,
+  `shared/perp-account.js`, `js/perpetuals-page.js`), and `getFeeCreditStatus` on the
+  portfolio. `cancelPerpOrder` is called too and is not in the contract yet. The site asks for
+  each only of a wallet that lists it.
 - Planned: BTC HTLC fills for on-chain cross swaps, blinded PSET decode for
   the confidential approval screen.
 
