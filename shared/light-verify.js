@@ -201,20 +201,20 @@ export function reverseBytes(bytes) {
   return out;
 }
 
-function bytesEqual(a, b) {
+export function bytesEqual(a, b) {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
 }
 
-function toRawBytes(raw) {
+export function toRawBytes(raw) {
   if (typeof raw === 'string') return hexToBytes(raw);
   return toUint8Array(raw);
 }
 
 // Canonical Bitcoin CompactSize varint reader (rejects non-canonical encodings).
-function readCompactSize(bytes, offset) {
+export function readCompactSize(bytes, offset) {
   if (offset >= bytes.length) {
     throw new VerificationError('SEQUENTIA_HEADER_MALFORMED', 'Unexpected end of header reading CompactSize');
   }
@@ -246,7 +246,7 @@ function readCompactSize(bytes, offset) {
   throw new VerificationError('SEQUENTIA_HEADER_MALFORMED', 'Oversized 8-byte CompactSize in header');
 }
 
-function readVarBytes(bytes, offset) {
+export function readVarBytes(bytes, offset) {
   const { value: len, nextOffset } = readCompactSize(bytes, offset);
   if (nextOffset + len > bytes.length) {
     throw new VerificationError('SEQUENTIA_HEADER_MALFORMED', 'Truncated variable-length slice in header');
@@ -1787,3 +1787,52 @@ export async function verifyChainTipBeforeSwap({
     localOverride: localSequentiaOverride,
   });
 }
+
+// ---- 5. SEQDEX1 disclosures, relay policy, order walk & posfinproof finality ----
+//
+// The two modules import each other; seqdex1-verify.js uses nothing from here until it is called.
+export {
+  DEFAULT_MIN_FEE_BPS,
+  FINALITY_BLS_DST,
+  MAX_MERKLE_DEPTH,
+  MIN_COMPLETION_QUORUM,
+  QUORUM_CONSENSUS,
+  QUORUM_TWO_THIRDS,
+  SEQDEX1_LEAF_VERSION,
+  SEQDEX1_MAGIC,
+  SEQDEX1_MAX_PAYLOAD_LEN,
+  SEQDEX1_NO_PAIR,
+  TEMPLATE_ORDER,
+  TEMPLATE_POOL,
+  TEMPLATE_ROUND_ORDER,
+  buildDisclosureTapscript,
+  canonicalCmr,
+  checkAnchorDepth,
+  comparePrice,
+  decodeTapData,
+  deriveCovenantOutput,
+  encodeDisclosurePayload,
+  finalityDigest,
+  finalityQuorum,
+  parseAnchor,
+  parseDisclosurePayload,
+  parseDisclosureTapscript,
+  parseDisclosureWitness,
+  parseSequentiaHeaderPreimage,
+  readStrippedTransaction,
+  sortFundedOffers,
+  sortUnfundedOffers,
+  tapDataLength,
+  taprootOutputKey,
+  validateDisclosure,
+  validateTapData,
+  verifyBitcoinChainToTip,
+  verifyBitcoinPeers,
+  verifyFinality,
+  verifyMakerPayout,
+  verifyMerkleBranch,
+  verifyOrderOffer,
+  verifySequentiaPeers,
+  verifySwapSnapshot,
+  walkOrderBook,
+} from './seqdex1-verify.js';
