@@ -15,8 +15,8 @@ for (const path of ['/', '/index.html']) {
     await expect(page.locator('.seq-topbar-nav a')).toHaveText(['Wallet', 'Pools', 'Explorer', 'Faucet']);
     await expect(page.locator('#btnEndpoints')).toBeVisible();
     await expect(page.locator('#btnConnect')).toHaveText('Connect Wallet');
-    // A visitor's navigation holds the two default views and no room.
-    await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Portfolio']);
+    // A visitor's navigation holds the three default views and no room.
+    await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Perpetuals', 'Portfolio']);
     await expect(page.locator('#devNav a.on')).toHaveText('Markets');
     await expect(page.locator('.foot')).toContainText('TradingView');
   });

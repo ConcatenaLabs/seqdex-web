@@ -1,17 +1,18 @@
-// SeqDEX's one page: the markets, a pair and the portfolio are views of it. The header with
-// the wallet stays put and the wallet is connected once; moving between views (a link, a
-// row of the Tickers panel, back and forward) changes the address with the History API and
-// swaps the view, loading no page. index.html, market.html and portfolio.html each serve
-// this same page, so every address opens directly, a reload included.
+// SeqDEX's one page: the markets, a pair, the perpetuals and the portfolio are views of it. The
+// header with the wallet stays put and the wallet is connected once; moving between views (a
+// link, a row of the Tickers panel, back and forward) changes the address with the History API
+// and swaps the view, loading no page. index.html, market.html, perpetuals.html and
+// portfolio.html each serve this same page, so every address opens directly, a reload included.
 import { initChrome, footer, markNav } from '../shared/app.js';
 import { start as startStore } from './store.js';
 import { setFollow } from './nav.js';
 import { lifecycle } from './life.js';
 import { mountMarkets } from './markets-page.js';
 import { mountPair } from './market-page.js';
+import { mountPerpetuals } from './perpetuals-page.js';
 import { mountPortfolio } from './portfolio-page.js';
 
-const VIEWS = { 'index.html': mountMarkets, 'market.html': mountPair, 'portfolio.html': mountPortfolio };
+const VIEWS = { 'index.html': mountMarkets, 'market.html': mountPair, 'perpetuals.html': mountPerpetuals, 'portfolio.html': mountPortfolio };
 const root = document.getElementById('view');
 const base = location.pathname.replace(/[^/]*$/, '');      // the folder the site is served from
 const pageOf = (u) => { if (!u.pathname.startsWith(base)) return null; const f = u.pathname.slice(base.length); return VIEWS[f] ? f : f === '' ? 'index.html' : null; };
@@ -22,7 +23,7 @@ function show() {
   // An old link to a pair on the markets page opens the pair's view.
   if (pageOf(u) === 'index.html' && u.searchParams.has('pair')) history.replaceState(null, '', base + 'market.html' + u.search);
   const page = pageOf(new URL(location.href)) || 'index.html';
-  document.body.classList.toggle('wide-term', page === 'market.html');
+  document.body.classList.toggle('wide-term', page === 'market.html' || page === 'perpetuals.html');
   if (current && current.page === page) { if (current.view && current.view.onUrl) current.view.onUrl(); return; }
   if (current) current.life.end();
   root.textContent = '';

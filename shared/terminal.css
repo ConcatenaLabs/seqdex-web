@@ -614,3 +614,32 @@ table.t-ord tr.pair-asset td { background: rgba(143, 184, 255, .05); }
   .t-ticket-card { transition: none; }
   .cm-spinner { animation: none; }
 }
+
+/* ---- Perpetuals (perpetuals.html): what its panels add to the terminal's. Every rule here is
+   under a pp- class of its own, so no other view is touched. ---- */
+.pp-grp td { padding: 8px 6px 3px !important; font: 700 10px var(--disp) !important; color: var(--faint); text-transform: uppercase; letter-spacing: .06em; cursor: default; }
+.pp-term tbody tr.pp-grp { cursor: default; }
+.pp-term tbody tr.pp-grp:hover td { background: none; }
+.pp-tools { border-bottom: 0; min-height: 34px; padding-bottom: 4px; }
+.pp-unit { display: inline-flex; align-items: center; gap: 6px; }
+.t-badge.pp-session { font-size: 11px; padding: 4px 9px; cursor: help; }
+.t-badge.pp-session.wait { background: var(--panel2); color: var(--dim); }
+.pp-health { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 9px; background: var(--bg); border: 1px solid var(--line2); font-size: 11.5px; }
+.pp-health-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.pp-health-top b { font: 700 13px var(--mono); }
+.pp-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.pp-bar i { display: block; height: 100%; background: var(--buy); }
+.pp-bar.mid i { background: var(--warn); }
+.pp-bar.low i { background: var(--sell); }
+.pp-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; }
+.pp-facts > span { display: flex; flex-direction: column; min-width: 0; color: var(--faint); font-size: 11px; }
+.pp-facts .num { font-size: 12px; font-weight: 600; color: var(--txt); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp-lev-top { display: flex; align-items: baseline; justify-content: space-between; font-size: 12px; }
+.pp-lev { grid-template-columns: repeat(5, 1fr); }
+.pp-lev button[aria-pressed="true"] { border-color: var(--accent); color: var(--txt); background: rgba(143, 184, 255, .14); }
+.pp-acct { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; border-top: 1px dashed var(--line); padding-top: 9px; }
+.pp-acct .t-btn { justify-content: center; padding: 7px 6px; }
+@media (min-width: 1397px) {
+  /* The tickers are as tall as the columns beside them, and never make them taller. */
+  .pp-term > .t-tickers-side { max-height: none; height: 0; min-height: 100%; }
+}

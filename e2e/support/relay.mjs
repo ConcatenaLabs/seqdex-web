@@ -3,6 +3,7 @@
 // request the site starts to make has to be mocked before it can pass.
 import * as F from './fixtures.mjs';
 
+const PERP = /^\/v1\/perp\/market\/(\d+)\/(orderbook|candles|trades)$/;
 const MARKET = /^\/v1\/market\/([^/]+)\/([^/]+)\/(ticker|candles|trades|fills|orderbook)$/;
 
 export function isRelayPath(path) {
@@ -19,12 +20,21 @@ export function answer(url) {
   if (sub === '/v1/markets') return { markets: F.markets(mount) };
   if (mount === 'seqob' && sub === '/v1/tickers') return { tickers: F.tickers };
   if (mount === 'seqob' && sub === '/v1/rounds') return { rounds: F.rounds };
+  const number = (key, fallback) => Number(url.searchParams.get(key) || fallback);
+  if (mount === 'seqob' && sub === '/v1/perp/markets') return { markets: F.perpMarkets };
+  const perp = mount === 'seqob' && PERP.exec(sub);
+  if (perp) {
+    const id = Number(perp[1]);
+    if (id >= F.PERP_COUNT) return null;
+    if (perp[2] === 'orderbook') return F.perpBook(id);
+    if (perp[2] === 'candles') return { candles: F.perpCandles(id, number('interval', 3600), number('limit', 200)) };
+    return { trades: F.perpTrades(id, number('limit', 60)) };
+  }
   const m = MARKET.exec(sub);
   if (!m) return null;
   const [base, quote] = [m[1], m[2]].map(decodeURIComponent);
   const t = F.tickerOf(base, quote);
   if (!t) return null;
-  const number = (key, fallback) => Number(url.searchParams.get(key) || fallback);
   switch (m[3]) {
     case 'ticker': return t;
     case 'candles': return { candles: F.candles(t, number('interval', 3600), number('limit', 200)) };

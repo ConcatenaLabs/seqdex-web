@@ -127,7 +127,7 @@ for (const wallet of [null, 'user']) {
       await expect(page.locator('#routeChips')).toBeHidden();
       await expect(page.locator('#htRoute')).toBeHidden();
       await expect(page.locator('#bookPane')).not.toContainText('0.1998');
-      await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Portfolio']);
+      await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Perpetuals', 'Portfolio']);
       expect(await railWords(page), 'on load').toEqual([]);
 
       await page.locator('#bookTabs button[data-b="trades"]').click();

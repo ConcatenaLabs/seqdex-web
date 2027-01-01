@@ -2,7 +2,7 @@
 // mode does. The leaves and pools rooms draw nothing of themselves but in developer mode.
 import { test, expect, expectDarkChassis, expectNoSidewaysScroll } from '../support/harness.mjs';
 
-const ROOM_LINKS = ['Markets', 'Portfolio', 'Rooms', 'LNDEX', 'On-chain DEX', 'Confidential DEX', 'Channels', 'Leaves', 'Pools'];
+const ROOM_LINKS = ['Markets', 'Perpetuals', 'Portfolio', 'Rooms', 'LNDEX', 'On-chain DEX', 'Confidential DEX', 'Channels', 'Leaves', 'Pools'];
 
 test.describe('no wallet', () => {
   test('rooms.html lists the four public rooms with their live lines', async ({ page, open }) => {
@@ -31,7 +31,7 @@ test.describe('no wallet', () => {
     test(`${path.slice(1)} draws nothing of its room`, async ({ page, open }) => {
       await open(path);
       await expect(page.locator('#room')).toHaveText('Nothing here without a wallet.');
-      await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Portfolio']);
+      await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Perpetuals', 'Portfolio']);
       await expect(page.locator('#room .panel')).toHaveCount(0);
     });
   }
