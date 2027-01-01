@@ -176,6 +176,18 @@ export function assetByTicker(ticker, domain = 'sequentia.io') {
   return null;
 }
 
+// The dollar assets a perpetuals account settles in, in the order they are offered: verified
+// registry entries alone, with the six decimals each is issued with. An entry that leaves its
+// decimals out reads as eight (parseRegistry) and is not taken. A ticker is not unique, so the
+// issuer's domain goes with each.
+const SETTLEMENT_TICKERS = ['USDC', 'USDT', 'USDC.e'];
+export function settlementAssets() {
+  return Object.entries(REGISTRY)
+    .filter(([id, m]) => isAssetId(id) && m.verified === true && m.precision === 6 && SETTLEMENT_TICKERS.includes(m.ticker))
+    .map(([id, m]) => ({ id: id.toLowerCase(), ticker: m.ticker, precision: m.precision, domain: m.domain }))
+    .sort((a, b) => SETTLEMENT_TICKERS.indexOf(a.ticker) - SETTLEMENT_TICKERS.indexOf(b.ticker) || (a.id < b.id ? -1 : 1));
+}
+
 // Resolves a URL pair token: exact 64-hex asset id, 'BTC', policy ticker, or a
 // VERIFIED registry ticker (never falls back to unverified squatter tickers).
 export function resolveAssetToken(token) {

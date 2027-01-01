@@ -21,34 +21,49 @@ const DEVELOPER = {
 // kept in `window.perpRequests`, for a check to read, and answered as if approved.
 const PERPS = {
   getPerpAccount: perpAccount,
+  openPerpAccount: { txid: 'd1'.repeat(32) },
+  splicePerpAccount: { txid: 'd2'.repeat(32) },
   placePerpOrder: { filled: '100000000' },
   cancelPerpOrder: {},
   pledgePerpBtc: {},
   exitPerpAccount: {},
 };
 
-function install({ answers }) {
+function install({ answers, refusals, then }) {
   window.perpRequests = [];
+  // A check may change what the wallet answers from here on.
+  window.walletAnswers = answers;
   window.sequentia = {
     isSequentia: true,
     on() {},
     async request({ method, params }) {
-      if (/^(place|cancel|pledge|exit)Perp/.test(method) && Object.hasOwn(answers, method)) window.perpRequests.push({ method, params: structuredClone(params) });
-      if (Object.hasOwn(answers, method)) return structuredClone(answers[method]);
+      if (/^(open|splice|place|cancel|pledge|exit)Perp/.test(method) && Object.hasOwn(answers, method)) window.perpRequests.push({ method, params: structuredClone(params) });
+      if (Object.hasOwn(refusals, method)) throw new Error(refusals[method]);
+      if (Object.hasOwn(answers, method)) {
+        // An answer that depends on the request's `asset` is written { byAsset: { <asset>: answer } }.
+        const a = answers[method], answer = a && a.byAsset ? a.byAsset[params.asset] : a;
+        Object.assign(answers, then[method]);
+        if (answer !== undefined) return structuredClone(answer);
+      }
       console.error('[wallet stand-in] unexpected request: ' + method);
       throw new Error('not served: ' + method);
     },
   };
 }
 
-// mode: 'user', 'developer', or 'perps' for a wallet in user mode that offers perpetuals.
-export function connectedWallet(page, mode) {
-  const answers = { ...USER, ...(mode === 'developer' ? DEVELOPER : {}), ...(mode === 'perps' ? PERPS : {}), getWalletMode: { mode: mode === 'perps' ? 'user' : mode } };
+// wallet: 'user', 'developer', or 'perps' for a wallet in user mode that offers perpetuals; or
+// { mode, answers, without, refusals, then }: one of those with `answers` of its own, `without`
+// the methods named, one that fails the methods of `refusals` with the words given, and one that
+// answers as `then[method]` says once that method was approved.
+export function connectedWallet(page, wallet) {
+  const { mode, answers: own = {}, without = [], refusals = {}, then = {} } = typeof wallet === 'string' ? { mode: wallet } : wallet;
+  const answers = { ...USER, ...(mode === 'developer' ? DEVELOPER : {}), ...(mode === 'perps' ? PERPS : {}), getWalletMode: { mode: mode === 'perps' ? 'user' : mode }, ...own };
+  for (const method of without) delete answers[method];
   answers.getCapabilities = {
     provider: 'sequentia-wallet-extension', version: 'e2e', network: 'sequentia-testnet',
     methods: [...Object.keys(answers), 'connect', 'placeOrder', 'cancelOrder'],
     features: ['balances-total', 'order-no-rest', 'order-post-only'],
     events: ['accountsChanged', 'disconnect', 'modeChanged'],
   };
-  return page.addInitScript(install, { answers });
+  return page.addInitScript(install, { answers, refusals, then });
 }
