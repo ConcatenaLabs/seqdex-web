@@ -1,6 +1,7 @@
 // Perpetuals (perpetuals.html): the four-column terminal over the 25 markets, in US dollars and
 // in BTC, its ticket, the pledge of bitcoin and the exit.
 import { test, expect, box, expectDarkChassis, expectNoSidewaysScroll, backgroundLuminance } from '../support/harness.mjs';
+import { perpMarkets } from '../support/fixtures.mjs';
 
 const PAGE = '/perpetuals.html';
 const COLUMNS = ['#tickersSide', '#chartCard', '#bookCard', '#ticketCard'];
@@ -187,6 +188,17 @@ test('Priced in: USD or BTC switches the header, the book, the chart and the fee
   await page.goBack();
   await expect(page.locator('#pairName')).toHaveText('ETH/USD');
   await expect(rows(page)).toHaveCount(25);
+});
+
+test('a trade older than every BTC trade has no price in BTC', async ({ page, open }) => {
+  const now = Math.floor(Date.now() / 1000);
+  const trades = (...all) => (route) => route.fulfill({ json: { trades: all.map(([ago, usd]) => ({ ts: now - ago, price: String(usd * 1e8), size: '100000000', side: 'buy' })) } });
+  await page.route('**/v1/perp/market/1/trades?*', trades([10, 3000], [100, 2000]));
+  await page.route('**/v1/perp/market/0/trades?*', trades([5, 50000], [50, 100000]));
+  await open(PAGE + '?market=ETH-BTC');
+  await ready(page);
+  await page.locator('#bookTabs button[data-b="trades"]').click();
+  await expect(page.locator('#trades .row span:first-child')).toHaveText(['0.0300000', '-']);
 });
 
 test('BTC prices start at a market that has them, and an address opens one', async ({ page, open }) => {
@@ -381,6 +393,74 @@ test.describe('a wallet that offers perpetuals', () => {
     await page.locator('#fSize').fill('2.1');
     await expect(page.locator('#fEstimate')).toContainText('This is more than the position it reduces.');
     await expect(page.locator('#fGo')).toBeDisabled();
+  });
+
+  test('a close against BTC that would open a BTC position is priced in USD instead', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-BTC');
+    await expect(page.locator('#posBox tr[data-position]')).toHaveCount(2);
+    await ready(page);
+    // Half of it buys back 0.03 of the 0.058 BTC sold; all of it would leave BTC bought.
+    await page.locator('#side-sell').click();
+    await page.locator('#optReduce').check();
+    await page.locator('#fSize').fill('1');
+    await expect(page.locator('#fGo')).toBeEnabled();
+    await page.locator('#fSize').fill('2');
+    await expect(page.locator('#fEstimate')).toContainText('This would also open or add to a BTC position. Switch to USD to reduce ETH only.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+
+    await page.locator('#posBox tr[data-position="ETH-USD"] button').click();
+    await expect(page.locator('#pairName')).toHaveText('ETH/USD');
+    await expect(page.locator('#fStatus')).toContainText('Your BTC position stays as it is.');
+    await expect(page.locator('#optReduce')).toBeChecked();
+    await page.locator('#fGo').click();
+    await expect.poll(() => requests(page)).toHaveLength(1);
+    expect((await requests(page))[0].params).toMatchObject({ market_id: 1, side: 'sell', size: '200000000', priced_in: 'USD', reduce_only: true });
+  });
+
+  test('while BTC is halted, an order against BTC may only reduce the BTC position', async ({ page, open }) => {
+    await page.route('**/v1/perp/markets', (route) => route.fulfill({ json: { markets: perpMarkets.map((m) => ({ ...m, halted: m.market_id === 0 })) } }));
+    await open(PAGE + '?market=ETH-BTC');
+    await expect(page.locator('#mAvail')).toBeVisible();
+    await ready(page);
+    await page.locator('#fSize').fill('1');
+    await expect(page.locator('#fEstimate')).toContainText('BTC is halted, and this order would open or add to a BTC position.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+    await page.locator('#side-sell').click();
+    await expect(page.locator('#fGo')).toBeEnabled();
+    await pricedIn(page, 'USD').click();
+    await ready(page);
+    await page.locator('#side-buy').click();
+    await page.locator('#fSize').fill('1');
+    await expect(page.locator('#fGo')).toBeEnabled();
+  });
+
+  test('an order that reverses a position needs the margin of the leverage chosen', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-USD');
+    await expect(page.locator('#mAvail')).toBeVisible();
+    await ready(page);
+    await page.locator('#levTabs button', { hasText: /^1x$/ }).click();
+    await page.locator('#side-sell').click();
+    await page.locator('#fSize').fill('4');
+    await expect(page.locator('#fEstimate')).toContainText('Not enough margin at 1x.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+    await page.locator('#levTabs button', { hasText: /^5x$/ }).click();
+    await expect(page.locator('#fGo')).toBeEnabled();
+  });
+
+  test('a market order past what the book holds within 1% asks for what was shown', async ({ page, open }) => {
+    const level = (usd, units) => ({ price: String(usd * 1e8), size: String(units * 1e8) });
+    await page.route('**/v1/perp/market/1/orderbook', (route) => route.fulfill({ json: { bids: [level(2999, 1)], asks: [level(3000, 1), level(3030, 0.5), level(3100, 9)] } }));
+    await open(PAGE + '?market=ETH-USD');
+    await expect(page.locator('#mAvail')).toBeVisible();
+    await ready(page);
+    await page.locator('#fSize').fill('3');
+    await expect(page.locator('#fEstimate')).toContainText('The book can fill 1.5 ETH within the price limit. The rest is not ordered.');
+    await expect(page.locator('#eValue')).toHaveText('$4,515.00');
+    await expect(page.locator('#eFee')).toHaveText('$0.9030');
+    await expect(page.locator('#fGo')).toHaveText('Buy 1.5 ETH');
+    await page.locator('#fGo').click();
+    await expect.poll(() => requests(page)).toHaveLength(1);
+    expect((await requests(page))[0].params).toMatchObject({ size: '150000000', price: '303000000000', type: 'market' });
   });
 
   test('the pledge, the exit and a cancel are one request each to the wallet', async ({ page, open }) => {

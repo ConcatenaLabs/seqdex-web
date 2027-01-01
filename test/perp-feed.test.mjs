@@ -50,3 +50,48 @@ test('an account reads whole or not at all', () => {
   for (const f of breaks) { const j = good(); f(j); assert.throws(() => parseAccount(j), undefined, String(f)); }
   assert.throws(() => parseAccount(null));
 });
+
+const MOST = 10n ** 16n, over = String(MOST + 1n);
+test('a price or a size over 10^16 is not read', () => {
+  const l = (price, size) => ({ price: String(price), size: String(size) });
+  assert.deepEqual(parseBook({ bids: [l(1, MOST), l(1, over)], asks: [l(MOST, 1), l(over, 1)] }), { bids: [{ price: 1n, size: MOST }], asks: [{ price: MOST, size: 1n }] });
+  assert.equal(parseFeeds({ markets: [{ market_id: 1, mark: String(MOST) }] })[1].mark, MOST);
+  for (const more of [{ mark: over }, { mark: '1', twap60: over }, { mark: '1', high_24h: over }]) assert.deepEqual(parseFeeds({ markets: [{ market_id: 1, ...more }] }), {});
+  assert.deepEqual(parseCandles({ candles: [{ t: 1, o: '1', h: over, l: '1', c: '1', v: '1' }] }), []);
+  const t = (price, size) => ({ ts: 1, price, size, side: 'buy' });
+  assert.equal(parseTrades({ trades: [t('1', String(MOST)), t(over, '1'), t('1', over)] }).length, 1);
+  const account = (size, entry_price = '1') => parseAccount({ settle: { decimals: 6, balance: '1' }, positions: [{ market_id: 1, size, entry_price }] });
+  assert.equal(account(String(-MOST)).positions[0].size, -MOST);
+  for (const args of [[over], ['-' + over], ['1', over]]) assert.throws(() => account(...args), /too large/);
+});
+test('a crossed book is refused; one whose best prices meet is not', () => {
+  const book = (bid, ask) => parseBook({ bids: [{ price: '1', size: '1' }, { price: bid, size: '1' }], asks: [{ price: '900', size: '1' }, { price: ask, size: '1' }] });
+  assert.throws(() => book('101', '100'), /crossed/);
+  assert.equal(book('100', '100').bids[0].price, 100n);
+  assert.deepEqual(parseBook({ bids: [{ price: '5', size: '1' }], asks: [] }).asks, []);
+});
+test('a trade of no known side is left out, not taken for a buy', () => {
+  const sides = ['buy', 'sell', 'BUY', 'short', '', null, undefined, 1];
+  assert.deepEqual(parseTrades({ trades: sides.map((side, i) => ({ ts: i + 1, price: '1', size: '1', side })) }).map((t) => t.side), ['sell', 'buy']);
+});
+test('an account whose lists are not lists, or whose weights are not shares, is refused', () => {
+  const good = () => ({
+    settle: { ticker: 'USDC', decimals: 6, balance: '1000' }, positions: [], btc_pledge: null,
+    collateral: [{ market_id: 3, balance: '5', init_bps: 0, maint_bps: '10000' }], orders: [{ order: 'a', market_id: 1, priced_in: 'USD', side: 'buy', size: '4', price: '6' }],
+  });
+  assert.deepEqual(parseAccount(good()).aux, [{ marketId: 3, balance: 5n, initBps: 0n, maintBps: 10000n }]);
+  for (const key of ['positions', 'collateral', 'orders']) {
+    for (const value of [null, {}, 'x', 0, false, [null]]) assert.throws(() => parseAccount({ ...good(), [key]: value }), undefined, `${key}: ${JSON.stringify(value)}`);
+  }
+  const { collateral, orders, ...bare } = good();
+  assert.deepEqual([parseAccount(bare).aux, parseAccount(bare).orders], [[], []]);
+  const { positions, ...blind } = good();
+  assert.throws(() => parseAccount(blind), /not a list/);
+  for (const value of [{}, 'x', false, 0]) assert.throws(() => parseAccount({ ...good(), btc_pledge: value }));
+  for (const [key, value] of [['init_bps', 10001], ['maint_bps', '10001'], ['init_bps', -1], ['maint_bps', '-1'], ['init_bps', undefined]]) {
+    const j = good(); j.collateral[0][key] = value;
+    assert.throws(() => parseAccount(j), undefined, `${key}: ${value}`);
+  }
+  const j = good(); j.orders[0].side = 'hold';
+  assert.throws(() => parseAccount(j), /not a side/);
+});

@@ -15,9 +15,9 @@ import {
   CLASSES, MARKETS, CROSS_MARKETS, BTC_MARKET, marketById, marketsOfClass, parseSymbol, symbolOf, maxLeverageOf,
 } from '../shared/perp-catalog.js';
 import {
-  E8, BPS, BTC_INIT_BPS, MIN_PLEDGE_SATS, RATIO_DECIMALS, RATIO_ONE, floorDiv, ceilDiv, roundHalfAway, btcRatio, btcRatioCandles,
-  impliedBtcBook, portfolioHealth, positionPnl, applyFills, compositeFeeAtoms, collarOf, quoteOrder, marginRateBps, sizeForMargin,
-  formatFixed, plainFixed, toNumber,
+  E8, BPS, BTC_INIT_BPS, MIN_PLEDGE_SATS, RATIO_DECIMALS, RATIO_ONE, ceilDiv, roundHalfAway, btcRatio, btcRatioCandles,
+  impliedBtcBook, portfolioHealth, positionPnl, hedgeSatoshis, applyFills, reducesPosition, reducesOnly, compositeFeeAtoms,
+  collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed, toNumber,
 } from '../shared/perp-math.js';
 import { fetchFeeds, fetchBook, fetchCandles, fetchTrades, parseAccount } from '../shared/perp-feed.js';
 import { fmtPrice } from './tickers-panel.js';
@@ -389,12 +389,13 @@ export function mountPerpetuals(root, life) {
   function paintTrades() {
     const box = $('trades');
     box.textContent = '';
-    // In BTC, a trade is priced by BTC's own last trade before it (both lists are newest first).
-    const btcAt = (ts) => trades.btc.find((t) => t.ts <= ts) || trades.btc[trades.btc.length - 1];
-    const shown = trades.base.slice(0, 40).filter((t) => !inBtc() || btcAt(t.ts));
+    // In BTC, a trade is priced by BTC's own last trade before it (both lists are newest first),
+    // and has no price when there is none: a later one was not known then.
+    const btcAt = (ts) => trades.btc.find((t) => t.ts <= ts) || null;
+    const shown = trades.base.slice(0, 40);
     if (!shown.length) { box.appendChild(el('p', 't-empty', 'No trades yet')); return; }
     for (const t of shown) {
-      const p = inBtc() ? btcRatio(t.price, btcAt(t.ts).price, RATIO_ONE) : t.price;
+      const b = inBtc() ? btcAt(t.ts) : null, p = !inBtc() ? t.price : b && btcRatio(t.price, b.price, RATIO_ONE);
       box.appendChild(div('row', null, el('span', t.side === 'sell' ? 'down' : 'up', shownPrice(p)), el('span', null, amountText(t.size, cur.market)), el('span', null, new Date(t.ts * 1000).toTimeString().slice(0, 8))));
     }
   }
@@ -478,8 +479,6 @@ export function mountPerpetuals(root, life) {
 
   const healthOf = (account) => { try { return feeds ? portfolioHealth(account, feeds) : null; } catch { return null; } };
   const positionIn = (id) => (ready() && acct.data.positions.find((p) => p.marketId === id)) || null;
-  // Whether the order only makes the position in this market smaller.
-  const reduces = (qty) => { const p = positionIn(cur.market.id); return !!p && (p.size > 0n) === (side === 'sell') && qty <= abs(p.size); };
 
   // What the form asks for, counted: { quote, fee, needed, cap, after, params, why }. `why` says
   // what stands in the way; null for a form with no size in it.
@@ -489,29 +488,41 @@ export function mountPerpetuals(root, life) {
     if (feedError || bookError) return { why: 'Prices are unavailable right now.' };
     if (!f || !books || (inBtc() && !btcMark())) return { why: 'Loading the order book…' };
     const buy = side === 'buy';
-    let qty, limit = null, quote;
+    const collar = !f.sessionOpen && !f.halted ? collarOf(f.mark, m.closedCollarBps) : null;
+    const inside = (p) => !collar || (p >= collar.low && p <= collar.high);
+    const outside = collar && `Until the market opens, orders are taken between $${usdPrice(collar.low)} and $${usdPrice(collar.high)}.`;
+    const nobody = buy ? 'Nobody is selling enough right now.' : 'Nobody is buying enough right now.';
+    let limit = null, cap = null, quote;
     try {
-      qty = typed ?? amountAtoms($('fSize').value, m.decimals);
+      const qty = typed ?? amountAtoms($('fSize').value, m.decimals);
       if (type === 'limit') limit = priceAtoms($('fPrice').value, inBtc() ? RATIO_DECIMALS : 8);
-      quote = quoteOrder({ marketId: m.id, pricedIn: cur.pricedIn, side, size: qty, limit, books });
+      let from = books;
+      if (type === 'market') {
+        const best = (b) => (buy ? b.asks : b.bids)[0];
+        if (!best(books.shown)) return { why: nobody };
+        if (!inside(best(books.base).price)) return { why: outside };
+        // Only what the order can take is counted: up to the price limit, and within the collar.
+        cap = slippageCap(best(books.shown).price, buy, SLIPPAGE_BPS);
+        if (collar) {
+          if (!inBtc()) cap = cap > collar.high ? collar.high : cap < collar.low ? collar.low : cap;
+          const within = (levels) => levels.filter((l) => inside(l.price));
+          from = { ...books, base: { bids: within(books.base.bids), asks: within(books.base.asks) } };
+        }
+      }
+      quote = quoteOrder({ marketId: m.id, pricedIn: cur.pricedIn, side, size: qty, limit, cap, books: from });
     } catch (e) { return { why: sentence(e.message) }; }
-    if (!quote) return { why: buy ? 'Nobody is selling enough right now.' : 'Nobody is buying enough right now.' };
+    if (!quote) return { why: nobody };
     const fee = compositeFeeAtoms(quote.fills, { settleScale: ready() ? acct.data.settleScale : 100n });
-    const out = { quote, fee, why: null };
+    const out = { quote, fee, cap, why: inside(quote.basePrice) ? null : outside };
     out.needed = ceilDiv(quote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: f.sessionOpen }), BPS);
-    if (limit == null) {
-      const best = (buy ? books.shown.asks : books.shown.bids)[0];
-      if (!best) return { why: 'The order book is empty.' };
-      out.cap = (buy ? floorDiv : ceilDiv)(best.price * (buy ? BPS + SLIPPAGE_BPS : BPS - SLIPPAGE_BPS), BPS);
+    // Each side of a pair against BTC answers for its own market.
+    const [own, hedge] = quote.fills.map((x) => reducesPosition(positionIn(x.marketId), x.delta));
+    if (f.halted && !own) out.why ||= 'This market is halted. Positions can only be reduced.';
+    if (inBtc() && feeds[BTC_MARKET].halted && !hedge) out.why ||= 'BTC is halted, and this order would open or add to a BTC position.';
+    if (reduceBox.checked && !reducesOnly(ready() ? acct.data.positions : [], quote.fills)) {
+      out.why ||= !positionIn(m.id) ? 'There is no position to reduce.' : !own ? 'This is more than the position it reduces.'
+        : `This would also open or add to a BTC position. Switch to USD to reduce ${m.base} only.`;
     }
-    if (!f.sessionOpen && !f.halted) {
-      const { low, high } = collarOf(f.mark, m.closedCollarBps);
-      if (!inBtc() && out.cap) out.cap = out.cap > high ? high : out.cap < low ? low : out.cap;
-      if (quote.basePrice < low || quote.basePrice > high) out.why = `Until the market opens, orders are taken between $${usdPrice(low)} and $${usdPrice(high)}.`;
-    }
-    const smaller = reduces(qty);
-    if (f.halted && !smaller) out.why ||= 'This market is halted. Positions can only be reduced.';
-    if (reduceBox.checked && !smaller) out.why ||= positionIn(m.id) ? 'This is more than the position it reduces.' : 'There is no position to reduce.';
     if (ready()) {
       const before = healthOf(acct.data);
       let step = null;
@@ -519,12 +530,12 @@ export function mountPerpetuals(root, life) {
       out.after = step && healthOf(step.account);
       if (!before || !out.after) return { ...out, why: 'Your margin cannot be counted right now.' };
       if (step.account.settleBalance < 0n) out.why ||= `Not enough ${acct.data.settleTicker} for the fee.`;
-      const held = positionIn(m.id), against = held && (held.size > 0n) === (side === 'sell');
-      if (step.increases && (out.after.available < 0n || (!against && before.available < out.needed + fee * acct.data.settleScale))) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
+      // Only an order that does nothing but reduce skips this: one that reverses a position opens another.
+      if (step.increases && (out.after.available < 0n || before.available < out.needed + fee * acct.data.settleScale)) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
     }
     out.params = {
-      market_id: m.id, side, type, size: qty.toString(), priced_in: cur.pricedIn,
-      price: (limit ?? out.cap).toString(), price_decimals: inBtc() ? RATIO_DECIMALS : 8,
+      market_id: m.id, side, type, size: quote.filled.toString(), priced_in: cur.pricedIn,
+      price: (limit ?? cap).toString(), price_decimals: inBtc() ? RATIO_DECIMALS : 8,
       rest: type === 'limit', reduce_only: reduceBox.checked, leverage,
     };
     return out;
@@ -584,8 +595,9 @@ export function mountPerpetuals(root, life) {
     }));
     levValue.textContent = `${leverage}x of ${max}x`;
   }
+  let painted = null;                    // the plan on the page: what is sent is what it says
   function paintTicket() {
-    const m = cur.market, key = accountKey(), p = plan(), q = p && p.quote, buy = side === 'buy';
+    const m = cur.market, key = accountKey(), p = painted = plan(), q = p && p.quote, buy = side === 'buy';
     paintHealth(); paintLeverage();
     for (const s of ['buy', 'sell']) { $('side-' + s).setAttribute('aria-pressed', String(s === side)); $('side-' + s).disabled = busy; }
     for (const t of ['market', 'limit']) { $('type-' + t).setAttribute('aria-pressed', String(t === type)); $('type-' + t).disabled = busy; }
@@ -614,7 +626,7 @@ export function mountPerpetuals(root, life) {
       line(inBtc() ? 'Single fee (2 bps)' : type === 'limit' ? 'Fee (2 bps, at most)' : 'Fee (2 bps)', inBtc() ? btc(p.fee * scale) : '$' + formatFixed(p.fee * scale, 8, 4), 'eFee');
       const end = p.after && p.after.liquidation.find((l) => l.marketId === m.id);
       if (end) line('Liquidation price', end.price == null ? NONE : '$' + usdPrice(end.price), 'eLiq');
-      if (q.short) est.appendChild(el('div', 't-est-warn', `The book can fill ${sizeText(q.filled, m)} now. The rest is cancelled.`));
+      if (q.short) est.appendChild(el('div', 't-est-warn', `The book can fill ${sizeText(q.filled, m)} within the price limit. The rest is not ordered.`));
     }
     const blocked = !key ? null : noAccount() || (p && p.why);
     if (p && p.why) est.appendChild(el('div', 't-est-high', p.why));
@@ -650,7 +662,7 @@ export function mountPerpetuals(root, life) {
     }
   }
   async function submit() {
-    const p = plan(), m = cur.market, name = label(m);
+    const p = painted, m = cur.market, name = label(m);
     if (busy || !p || p.why || !ready()) return;
     const r = await ask('placePerpOrder', p.params, (x) => {
       const filled = typeof x.filled === 'string' && /^\d+$/.test(x.filled) ? BigInt(x.filled) : 0n;
@@ -747,10 +759,14 @@ export function mountPerpetuals(root, life) {
   $('posTabs').replaceWith(tabs('t-tabs', 'posTabs', 'p', [['positions', 'Positions'], ['orders', 'Open orders']], (t) => { blotterTab = t; paintBlotter(); }));
   function closePosition(p) {
     if (busy) return;
-    // BTC itself trades in dollars only.
-    select({ market: marketById(p.marketId), pricedIn: p.marketId === BTC_MARKET ? 'USD' : cur.pricedIn }, { push: true });
+    // BTC itself trades in dollars only, and so does a close whose BTC side would open or add to a
+    // BTC position instead of reducing one.
+    const mark = feeds && feeds[p.marketId] && feeds[p.marketId].mark, alone = p.marketId === BTC_MARKET;
+    const opens = inBtc() && !alone && mark && btcMark() && !reducesPosition(positionIn(BTC_MARKET), hedgeSatoshis(p.marketId, -p.size, mark, btcMark()));
+    select({ market: marketById(p.marketId), pricedIn: alone || opens ? 'USD' : cur.pricedIn }, { push: true });
     type = 'market'; side = p.size > 0n ? 'sell' : 'buy'; reduceBox.checked = true;
     $('fSize').value = plainFixed(abs(p.size), marketById(p.marketId).decimals);
+    if (opens) status.say('status', 'Priced in USD: closing against BTC would also open or add to a BTC position. Your BTC position stays as it is.', { kind: 'succeeded' });
     paintTicket();
     if (phone.matches) sheet(true);
   }

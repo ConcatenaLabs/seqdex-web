@@ -8,8 +8,8 @@ import {
 } from '../shared/perp-catalog.js';
 import {
   E8, FUNDING_ONE, RATIO_ONE, floorDiv, ceilDiv, roundHalfAway, notionalUsd, positionPnl, hedgeSatoshis, btcRatio,
-  impliedBtcBook, btcRatioCandles, compositeFeeAtoms, portfolioHealth, applyFills, collarOf, quoteOrder,
-  marginRateBps, sizeForMargin, formatFixed, plainFixed,
+  impliedBtcBook, btcRatioCandles, compositeFeeAtoms, portfolioHealth, applyFills, reducesPosition, reducesOnly,
+  collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed,
 } from '../shared/perp-math.js';
 
 const usd = (n) => BigInt(n) * E8;
@@ -345,6 +345,44 @@ test('the liquidation price is where maintenance margin stops being covered', ()
     }
   }
 });
+test('the liquidation price is never further than marginAt puts it, whatever the roundings', () => {
+  // Prices of a few hundred atoms, so that every one from the price now outwards can be counted.
+  const r = sequence(4242n);
+  let found = 0, none = 0;
+  for (let k = 0; k < 240; k++) {
+    const id = [7, 2, 0][k % 3], mark = r.between(50n, 400n), unit = 10n ** BigInt(MARKETS[id].decimals);
+    const size = r.between(1n, r.chance(2) ? 3n * unit : 60n * unit) * (r.chance(2) ? -1n : 1n);
+    const account = {
+      ...empty, settleScale: 1n, settleBalance: r.between(0n, 3000n), positions: [long(id, size, r.between(50n, 400n), r.between(0n, 9n))],
+      aux: r.chance(2) ? [{ marketId: id, balance: r.between(1n, 2n * unit), initBps: 5000n, maintBps: 7777n }] : [],
+      btcPledge: id === 0 && r.chance(2) ? { sats: r.between(1n, E8), creditActive: true } : null,
+    };
+    const slackAt = (p) => { const h = portfolioHealth(account, { [id]: feed(p, { funding: 5n }) }); return h.maintEquity - h.mm; };
+    if (slackAt(mark) <= 0n) continue;
+    const { price: at, distanceBps } = portfolioHealth(account, { [id]: feed(mark, { funding: 5n }) }).liquidation.find((l) => l.marketId === id);
+    if (at == null) {
+      none++;
+      for (let p = 1n; p <= mark; p++) assert.ok(slackAt(p) >= 0n, `${k}: no liquidation price, yet short at ${p}`);
+      continue;
+    }
+    found++;
+    const way = at < mark ? -1n : 1n;
+    // Far prices are sampled; the last 100 before the reported one are all counted.
+    const step = abs(at - mark) > 200n ? abs(at - mark) / 100n : 1n;
+    for (let p = mark; p !== at && (at - p) * way > 0n; p += way * step) assert.ok(slackAt(p) >= 0n, `${k}: short at ${p}, before ${at}`);
+    for (let n = 1n; n <= 100n && n < abs(at - mark); n++) assert.ok(slackAt(at - way * n) >= 0n, `${k}: short ${n} before ${at}`);
+    // Nor is it needlessly near: no more than the roundings themselves are left there.
+    assert.ok(slackAt(at) < 4n, `${k}: ${slackAt(at)} left at ${at}`);
+    assert.equal(distanceBps, abs(at - mark) * 10000n / mark);
+  }
+  assert.ok(found > 60 && none > 20, `${found} found, ${none} none`);
+});
+test('a margin within a rounding of its end is at its liquidation price', () => {
+  const account = { ...empty, settleScale: 1n, positions: [long(1, E8, usd(3000))] };
+  const at = (settleBalance) => portfolioHealth({ ...account, settleBalance }, { 1: feed(usd(3000)) }).liquidation[0];
+  assert.deepEqual(at(usd(60) + 1n), { marketId: 1, price: usd(3000), distanceBps: 0n });       // 2% of 3,000, and one atom
+  assert.ok(at(usd(60) + 10n).price < usd(3000));
+});
 test('a position no price can end has no liquidation price', () => {
   const h = portfolioHealth({ ...empty, positions: [long(1, E8, usd(3000))] }, { 1: feed(usd(3000)) });
   assert.deepEqual(h.liquidation, [{ marketId: 1, price: null, distanceBps: null }]);
@@ -385,6 +423,21 @@ test('a pair against BTC opens and closes in one step each, its hedges in one po
   assert.deepEqual([c.account.positions, c.account.realizedPnl, c.fee, c.increases], [[], 5000000100n, 620000n, false]);
 });
 
+test('a step reduces only when every one of its fills does', () => {
+  const held = [long(0, -5_800_000n, usd(100000)), long(1, 2n * E8, usd(2900))];
+  for (const [delta, want] of [[-E8, true], [-2n * E8, true], [-2n * E8 - 1n, false], [1n, false], [0n, false]]) assert.equal(reducesPosition(held[1], delta), want);
+  assert.equal(reducesPosition(undefined, -1n), false);
+  const pair = (q) => [fill(1, -q, usd(3000)), fill(0, hedgeSatoshis(1, -q, usd(3000), usd(100000)), usd(100000))];
+  assert.equal(reducesOnly(held, pair(E8)), true);
+  // Two ETH are worth 0.06 BTC now: the whole of them would leave 0.002 BTC long.
+  assert.equal(reducesOnly(held, pair(2n * E8)), false);
+  assert.equal(reducesOnly(held, [fill(1, -2n * E8, usd(3000))]), true);
+  assert.equal(reducesOnly([held[1]], pair(E8)), false);
+  for (const fills of [pair(E8), pair(2n * E8)]) {
+    assert.equal(applyFills({ ...empty, positions: held }, fills, { 0: feed(usd(100000)), 1: feed(usd(3000)) }).increases, !reducesOnly(held, fills));
+  }
+});
+
 // ---- an order before it is sent ----
 const books = {
   base: { bids: [level(usd(2999), E8), level(usd(2998), E8)], asks: [level(usd(3001), E8), level(usd(3003), E8)] },
@@ -406,6 +459,59 @@ test('a market order is priced through the book, its average against it', () => 
   // Not enough BTC on the other side: no price, rather than one for part of it.
   const thin = { ...books, btc: { bids: [level(usd(60000), 1n)], asks: [] } };
   assert.equal(quoteOrder({ marketId: 1, pricedIn: 'BTC', side: 'buy', size: E8, books: thin }), null);
+});
+test('the price limit of a market order is rounded towards the best price and never past it', () => {
+  assert.equal(slippageCap(usd(3000), true, 100n), usd(3030));
+  assert.equal(slippageCap(usd(3000), false, 100n), usd(2970));
+  assert.deepEqual([slippageCap(150n, true, 100n), slippageCap(150n, false, 100n), slippageCap(1n, true, 100n), slippageCap(1n, false, 100n)], [151n, 149n, 1n, 1n]);
+});
+test('a market order takes nothing past its price limit, and is counted without it', () => {
+  const deep = {
+    base: { bids: [level(usd(2999), E8), level(usd(2900), 9n * E8)], asks: [level(usd(3000), E8), level(usd(3030), E8), level(usd(3031), 9n * E8)] },
+    btc: { bids: [level(usd(60000), 10n * E8)], asks: [level(usd(60000), 10n * E8)] },
+  };
+  const ask = (side, size, cap, pricedIn = 'USD', from = deep) => quoteOrder({ marketId: 1, pricedIn, side, size, cap, books: from });
+  const buy = ask('buy', 5n * E8, slippageCap(usd(3000), true, 100n));
+  assert.deepEqual([buy.filled, buy.short, buy.basePrice, buy.notional], [2n * E8, true, usd(3015), usd(6030)]);     // the limit itself is taken
+  assert.equal(compositeFeeAtoms(buy.fills, { settleScale: 100n }), 1206000n);
+  const sell = ask('sell', 5n * E8, slippageCap(usd(2999), false, 100n));
+  assert.deepEqual([sell.filled, sell.short, sell.basePrice], [E8, true, usd(2999)]);
+  assert.equal(ask('buy', 5n * E8, null).filled, 5n * E8);
+  assert.equal(ask('buy', E8, usd(2999)), null);
+  // The margin and the liquidation price are those of what is filled.
+  const feeds = { 1: feed(usd(3000)) }, small = { ...empty, settleBalance: 500_000_000n };
+  const after = (q) => portfolioHealth(applyFills(small, q.fills, feeds).account, feeds);
+  assert.deepEqual(after(buy), after(ask('buy', 2n * E8, null)));
+  assert.notDeepEqual(after(buy), after(ask('buy', 5n * E8, null)));
+
+  // Against BTC the limit is a price in BTC: here it is reached by the market's asks, then by BTC's bids.
+  const cap = slippageCap(RATIO_ONE / 20n, true, 100n);
+  const pair = ask('buy', 5n * E8, cap, 'BTC');
+  assert.deepEqual([pair.filled, pair.short, pair.basePrice, pair.btcPrice, pair.fills[1].delta], [2n * E8, true, usd(3015), usd(60000), -10_050_000n]);
+  const thin = { ...deep, btc: { bids: [level(usd(60000), 2_500_000n), level(usd(59000), 10n * E8)], asks: [] } };
+  const half = ask('buy', 5n * E8, cap, 'BTC', thin);
+  assert.deepEqual([half.filled, half.short, half.btcPrice, half.fills[1].delta], [E8 / 2n, true, usd(60000), -2_500_000n]);
+});
+test('a capped order against BTC fills what the two books hold within the limit, to the atom', () => {
+  const r = sequence(77n);
+  let short = 0, whole = 0;
+  for (let k = 0; k < 960; k++) {
+    const id = 1 + k % 24, fine = E8 / 10n ** BigInt(MARKETS[id].decimals), buy = r.chance(2);
+    const side = (from, step) => Array.from({ length: 5 }, (_, i) => level(from + BigInt(i) * step, r.between(10n ** 6n, 10n ** 9n)));
+    const bookOf = (mid) => ({ bids: side(mid, -(mid / 300n)), asks: side(mid + mid / 1000n, mid / 300n) });
+    const from = { base: bookOf(r.between(usd(1), usd(9000))), btc: bookOf(r.between(usd(20000), usd(200000))) };
+    const implied = impliedBtcBook(id, from.base, from.btc, { one: RATIO_ONE })[buy ? 'asks' : 'bids'];
+    const cap = slippageCap(implied[0].price, buy, 100n), size = r.between(10n ** 6n, r.chance(2) ? 10n ** 8n : 10n ** 10n);
+    const q = quoteOrder({ marketId: id, pricedIn: 'BTC', side: buy ? 'buy' : 'sell', size, cap, books: from });
+    const within = implied.filter((l) => (buy ? l.price <= cap : l.price >= cap));
+    const held = within.reduce((t, l) => t + l.depth, 0n);
+    const levels = buy ? from.base.asks : from.base.bids;
+    const worthOf = (n) => levels.reduce(([left, sum], l) => { const t = left < l.size ? left : l.size; return [left - t, sum + t * l.price * fine]; }, [n, 0n])[1];
+    assert.ok(worthOf(q.filled) <= held, `${k}: past the limit`);
+    assert.equal(q.short, q.filled < size);
+    if (q.short) { short++; assert.ok(worthOf(q.filled + 1n) > held || q.filled === levels.reduce((t, l) => t + l.size, 0n), `${k}: less than it holds`); } else whole++;
+  }
+  assert.ok(short > 100 && whole > 100, `${short} short, ${whole} whole`);
 });
 test('a limit order is priced at its limit, in USD or in BTC', () => {
   const inUsd = quoteOrder({ marketId: 1, pricedIn: 'USD', side: 'buy', size: E8, limit: usd(2900), books });

@@ -18,7 +18,7 @@ export const MIN_PLEDGE_SATS = 50_000n;
 // hundred satoshis, too few whole ones to tell two prices apart.
 export const RATIO_DECIMALS = 12;
 export const RATIO_ONE = 10n ** BigInt(RATIO_DECIMALS);
-const MAX = 10n ** 16n;   // the largest price and the largest size
+export const MAX = 10n ** 16n;   // the largest price and the largest size
 
 const abs = (a) => (a < 0n ? -a : a);
 const min = (a, b) => (a < b ? a : b);
@@ -184,19 +184,36 @@ function marginAt(account, feeds, priceOf) {
   return r;
 }
 // The price of one market at which maintenance margin is no longer covered, every other price as
-// it is; null when no price of it gets there. Rounded towards the price now, so it is never
-// shown further away than it is.
+// it is; null when no price of it gets there. Never further away than it is: every price between
+// the one now and this one is covered by marginAt's own count, roundings included.
 function breachPrice(account, feeds, id, slack) {
-  const m = market(id), mark = feedOf(feeds, id).mark;
+  const m = market(id), f = feedOf(feeds, id), mark = f.mark;
   const pos = account.positions.find((p) => p.marketId === id);
   // What one price atom adds to equity less maintenance margin, over 10^decimals * 10^4.
   let slope = pos ? pos.size * BPS - abs(pos.size) * BigInt(m.mmrBps) : 0n;
   for (const a of account.aux || []) if (a.marketId === id) slope += a.balance * a.maintBps;
   if (id === BTC_MARKET && account.btcPledge && account.btcPledge.creditActive) slope += account.btcPledge.sats * BTC_MAINT_BPS;
+  // Only this market's part of the margin moves with its price.
+  const own = {
+    settleBalance: 0n, settleScale: 1n, positions: pos ? [pos] : [],
+    aux: (account.aux || []).filter((a) => a.marketId === id), btcPledge: id === BTC_MARKET ? account.btcPledge : null,
+  };
+  const ownSlack = (p) => { const r = marginAt(own, { [id]: f }, () => p); return r.maint + r.pnl - r.mm; };
+  const rest = slack - ownSlack(mark);
+  // Each rounding takes less than one atom from a figure that is otherwise a straight line in the
+  // price: one for the result, one for each collateral, and for the margin one and a fraction.
+  // With this much left at both ends of a range, no price inside it is short.
+  const spare = BigInt(own.aux.length) + (own.btcPledge ? 1n : 0n) + 2n;
+  const safe = (p) => rest + ownSlack(p) >= spare;
+  if (!safe(mark)) return mark;
   if (!slope) return null;
-  const room = slack * scaleOf(m) * BPS;
-  const at = slope > 0n ? mark - floorDiv(room, slope) : mark + floorDiv(room, -slope);
-  return at > 0n && at <= MAX ? at : null;
+  let near = mark, far = slope > 0n ? 1n : MAX;
+  if (safe(far)) return null;
+  while (abs(far - near) > 1n) {
+    const mid = (near + far) / 2n;
+    if (safe(mid)) near = mid; else far = mid;
+  }
+  return far;
 }
 export function portfolioHealth(account, feeds) {
   const now = marginAt(account, feeds, (f) => f.mark);
@@ -226,6 +243,11 @@ export function portfolioHealth(account, feeds) {
   };
 }
 
+// Whether a fill only makes the position it meets smaller, and whether every fill of a step does:
+// a pair against BTC reduces only when its BTC side does too.
+export const reducesPosition = (held, delta) => !!held && delta !== 0n && (delta > 0n) !== (held.size > 0n) && abs(delta) <= abs(held.size);
+export const reducesOnly = (positions, fills) => fills.every((f) => reducesPosition(positions.find((p) => p.marketId === f.marketId), f.delta));
+
 // The account after a step's fills, for a preview. An increase realizes the position's result at
 // the fill and starts the whole of it again there; a decrease keeps the entry of what is left.
 export function applyFills(account, fills, feeds) {
@@ -234,7 +256,7 @@ export function applyFills(account, fills, feeds) {
   for (const f of fills) {
     const funding = feedOf(feeds, f.marketId).funding, old = slots.get(f.marketId);
     const q = (old ? old.size : 0n) + size(f.delta);
-    const reduces = !!old && (q === 0n || ((q > 0n) === (old.size > 0n) && abs(q) < abs(old.size)));
+    const reduces = reducesPosition(old, f.delta);
     if (!reduces) increases = true;
     if (old) realizedPnl += positionPnl(reduces ? { ...old, size: -f.delta } : old, f.price, funding);
     if (q === 0n) slots.delete(f.marketId);
@@ -254,17 +276,31 @@ export function collarOf(mark, collarBps) {
 }
 
 // ---- an order before it is sent ----
-// What `qty` takes from a side of a book: { filled, avg, worst }, the average rounded against
+// The worst price a market order takes: `bps` past the best one, rounded towards it.
+export function slippageCap(best, buy, bps) {
+  return (buy ? floorDiv : ceilDiv)(price(best) * (buy ? BPS + int(bps, 'slippage') : BPS - bps), BPS);
+}
+// What `qty` takes from a side of a book: { filled, cost, avg }, the average rounded against
 // the order.
 function takeSize(levels, qty, buy) {
-  let left = qty, cost = 0n, worst = null;
+  let left = qty, cost = 0n;
   for (const l of levels) {
     if (!left) break;
     const q = min(left, l.size);
-    cost += q * l.price; left -= q; worst = l.price;
+    cost += q * l.price; left -= q;
   }
   const filled = qty - left;
-  return { filled, avg: filled ? (buy ? ceilDiv : floorDiv)(cost, filled) : null, worst };
+  return { filled, cost, avg: filled ? (buy ? ceilDiv : floorDiv)(cost, filled) : null };
+}
+// The size the book of a market against BTC holds up to a price. A level matched in pieces is
+// put together again before it is divided, so no atom of it is lost.
+function pairSize(id, books, buy, within) {
+  const fine = E8 / scaleOf(market(id)), worths = new Map();
+  for (const l of impliedBtcBook(id, books.base, books.btc, { one: RATIO_ONE })[buy ? 'asks' : 'bids']) {
+    if (!within(l.price)) break;
+    worths.set(l.basePrice, (worths.get(l.basePrice) || 0n) + l.depth);
+  }
+  return [...worths].reduce((sum, [p, worth]) => sum + worth / (p * fine), 0n);
 }
 // The average price of `worth` (1/10^16 USD) of BTC on a side of its book; null when the book
 // does not hold that much.
@@ -280,8 +316,9 @@ function takeWorth(levels, worth) {
 }
 // A quote for an order: { fills, basePrice, btcPrice, ratio, filled, notional, short }, or null when
 // there is nothing to price it with. `limit` is null for a market order, otherwise a price in
-// USD, or in BTC (`RATIO_ONE` parts) for a pair against BTC.
-export function quoteOrder({ marketId, pricedIn, side, size: qty, limit = null, books }) {
+// USD, or in BTC (`RATIO_ONE` parts) for a pair against BTC. `cap`, in the same unit, is the worst
+// price a market order takes: what the book holds past it is not filled, nor counted.
+export function quoteOrder({ marketId, pricedIn, side, size: qty, limit = null, cap = null, books }) {
   const m = market(marketId), buy = side === 'buy', inBtc = pricedIn === 'BTC';
   if (size(qty) < 0n) throw new RangeError('size outside its domain');
   const baseLevels = buy ? books.base.asks : books.base.bids;
@@ -292,10 +329,13 @@ export function quoteOrder({ marketId, pricedIn, side, size: qty, limit = null, 
     if (inBtc) btcPrice = btcLevels[0].price;
     basePrice = inBtc ? roundHalfAway(int(limit, 'limit') * btcPrice, RATIO_ONE) : limit;
   } else {
-    const t = takeSize(baseLevels, qty, buy);
+    const within = (p) => cap == null || (buy ? p <= int(cap, 'price cap') : p >= int(cap, 'price cap'));
+    const t = inBtc
+      ? takeSize(baseLevels, cap == null ? qty : min(qty, pairSize(marketId, books, buy, within)), buy)
+      : takeSize(baseLevels.filter((l) => within(l.price)), qty, buy);
     if (!t.filled) return null;
     filled = t.filled; basePrice = t.avg;
-    if (inBtc) btcPrice = takeWorth(btcLevels, filled * basePrice * (E8 / scaleOf(m)));
+    if (inBtc) btcPrice = takeWorth(btcLevels, t.cost * (E8 / scaleOf(m)));
     if (inBtc && btcPrice == null) return null;
   }
   const signed = buy ? filled : -filled;
