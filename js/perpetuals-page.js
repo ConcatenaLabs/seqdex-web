@@ -824,15 +824,23 @@ export function mountPerpetuals(root, life) {
     const input = amount.querySelector('input');
     const pick = el('select'), pickField = el('label', 't-fld');
     pick.id = pickField.htmlFor = 'marginAsset';
-    const syncOptions = () => {
+    const syncOptions = (init = false) => {
       const list = assets(), prev = pick.value;
+      const lost = !init && prev && !list.some((a) => a.id === prev);
       pick.textContent = '';
+      if (lost) {
+        const choose = el('option', null, 'Select asset');
+        choose.value = '';
+        pick.appendChild(choose);
+        input.value = '';
+      }
       for (const a of list) { const o = el('option', null, a.domain ? `${a.ticker} · ${a.domain}` : a.ticker); o.value = a.id; pick.appendChild(o); }
       pick.disabled = !list.length;
-      if (pick.disabled) pick.appendChild(el('option', null, 'None available'));
+      if (pick.disabled) { pick.textContent = ''; pick.appendChild(el('option', null, 'None available')); }
+      else if (lost) pick.value = '';
       else if (list.some((a) => a.id === prev)) pick.value = prev;
     };
-    syncOptions();
+    syncOptions(true);
     pickField.append(el('span', 'k t-k', 'Asset'), pick);
     const est = div('t-est', 'marginEstimate'), note = el('p', 'cm-sub');
     const send = button('t-btn cm-primary', 'Request in wallet', 'marginGo'), cancel = button('t-btn', 'Cancel', 'marginCancel', () => close());
