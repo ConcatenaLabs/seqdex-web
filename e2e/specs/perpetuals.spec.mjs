@@ -434,6 +434,19 @@ test.describe('a wallet that offers perpetuals', () => {
     await expect(page.locator('#fGo')).toBeEnabled();
   });
 
+  test('a BTC sell limit below the best bid checks the improved hedge against BTC halt and reduce-only', async ({ page, open }) => {
+    await page.route('**/v1/perp/markets', (route) => route.fulfill({ json: { markets: perpMarkets.map((m) => ({ ...m, halted: m.market_id === 0 })) } }));
+    await open(PAGE + '?market=ETH-BTC');
+    await expect(page.locator('#mAvail')).toBeVisible();
+    await ready(page);
+    await page.locator('#type-limit').click();
+    await page.locator('#side-sell').click();
+    await page.locator('#fPrice').fill('0.025');
+    await page.locator('#fSize').fill('2');
+    await expect(page.locator('#fEstimate')).toContainText('BTC is halted, and this order would open or add to a BTC position.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+  });
+
   test('an order that reverses a position needs the margin of the leverage chosen', async ({ page, open }) => {
     await open(PAGE + '?market=ETH-USD');
     await expect(page.locator('#mAvail')).toBeVisible();

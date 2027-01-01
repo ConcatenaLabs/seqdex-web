@@ -515,11 +515,28 @@ export function mountPerpetuals(root, life) {
     const fee = compositeFeeAtoms(quote.fills, { settleScale: ready() ? acct.data.settleScale : 100n });
     const out = { quote, fee, cap, why: inside(quote.basePrice) ? null : outside };
     out.needed = ceilDiv(quote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: f.sessionOpen }), BPS);
-    // Each side of a pair against BTC answers for its own market.
-    const [own, hedge] = quote.fills.map((x) => reducesPosition(positionIn(x.marketId), x.delta));
+    // Each side of a pair against BTC answers for its own market. On a BTC sell limit,
+    // a better bid ratio requires a larger BTC buy hedge than the limit-price preview.
+    let [own, hedge] = quote.fills.map((x) => reducesPosition(positionIn(x.marketId), x.delta));
+    let improvesHedge = false;
+    if (inBtc() && type === 'limit' && !buy) {
+      const bestBid = books.shown.bids[0];
+      if (bestBid && bestBid.price > limit) {
+        try {
+          const improved = quoteOrder({ marketId: m.id, pricedIn: cur.pricedIn, side, size: qty, limit: bestBid.price, books: from });
+          if (improved && !reducesPosition(positionIn(improved.fills[1].marketId), improved.fills[1].delta)) {
+            hedge = false;
+            improvesHedge = true;
+          }
+        } catch {
+          hedge = false;
+          improvesHedge = true;
+        }
+      }
+    }
     if (f.halted && !own) out.why ||= 'This market is halted. Positions can only be reduced.';
     if (inBtc() && feeds[BTC_MARKET].halted && !hedge) out.why ||= 'BTC is halted, and this order would open or add to a BTC position.';
-    if (reduceBox.checked && !reducesOnly(ready() ? acct.data.positions : [], quote.fills)) {
+    if (reduceBox.checked && (improvesHedge || !reducesOnly(ready() ? acct.data.positions : [], quote.fills))) {
       out.why ||= !positionIn(m.id) ? 'There is no position to reduce.' : !own ? 'This is more than the position it reduces.'
         : `This would also open or add to a BTC position. Switch to USD to reduce ${m.base} only.`;
     }
@@ -531,7 +548,7 @@ export function mountPerpetuals(root, life) {
       if (!before || !out.after) return { ...out, why: 'Your margin cannot be counted right now.' };
       if (step.account.settleBalance < 0n) out.why ||= `Not enough ${acct.data.settleTicker} for the fee.`;
       // Only an order that does nothing but reduce skips this: one that reverses a position opens another.
-      if (step.increases && (out.after.available < 0n || before.available < out.needed + fee * acct.data.settleScale)) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
+      if ((step.increases || improvesHedge) && (out.after.available < 0n || before.available < out.needed + fee * acct.data.settleScale)) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
     }
     out.params = {
       market_id: m.id, side, type, size: quote.filled.toString(), priced_in: cur.pricedIn,
