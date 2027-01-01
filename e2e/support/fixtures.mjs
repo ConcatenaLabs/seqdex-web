@@ -207,3 +207,52 @@ export const wallet = {
   },
   leaves: { leaves: { [ID.USDX]: { total: atoms(75), states: { live: atoms(75) } } } },
 };
+
+// ---- the perpetuals: 25 markets priced in 1/1e8 USD, as the relay serves them ----
+// [price, its change in a day in percent, a day's volume in USD], by market id. Shares trade in
+// sessions and are closed at this hour; the other session markets are open.
+const PERPS = [
+  [100000, 2, 2.4e9], [3000, 1, 1.1e9], [150, -3, 4e8], [0.2, 3.5, 2e6], [2.5, -1, 9e7], [40, 4, 6e7], [50, -2, 1e7], [0.2, 1.5, 8e7],
+  [180, 1.2, 5e8], [300, -2.5, 6e8], [400, 3, 2e8], [200, 0.4, 3e8], [220, 0.6, 2e8], [190, -0.3, 1e8], [600, 1.1, 2e8], [450, 0.2, 2e8], [250, -4, 9e7], [60, 5, 4e7],
+  [6000, 0.5, 8e8], [22000, 0.8, 7e8], [4000, 0.9, 3e8], [50, 1.4, 8e7], [80, -1.6, 2e8], [84, -1.5, 1e8], [4.5, 0.7, 3e7],
+];
+const PERP_DECIMALS = [8, 8, 6, 8, 6, 6, 8, 4, ...Array(17).fill(6)];
+export const PERP_COUNT = PERPS.length;
+const e8 = (usd) => String(Math.round(usd * 1e8));
+const perpSize = (id, units) => String(Math.round(units * 10 ** PERP_DECIMALS[id]));
+export const perpMarkets = PERPS.map(([price, change, volume], id) => ({
+  market_id: id, mark: e8(price), twap60: e8(price), funding: '0', funding_rate_e8: id ? '2500' : '1250',
+  open_24h: e8(price / (1 + change / 100)), high_24h: e8(price * 1.03), low_24h: e8(price * 0.97), volume_usd_24h: e8(volume),
+  session_open: !(id >= 8 && id <= 17), halted: false,
+}));
+// Twelve levels a side, five hundredths of a percent apart, each worth some $30,000 more than the last.
+export function perpBook(id) {
+  const [price] = PERPS[id];
+  const side = (way) => Array.from({ length: 12 }, (_, i) => {
+    const p = price * (1 + way * 0.0005 * (i + 1));
+    return { price: e8(p), size: perpSize(id, 30000 * (i + 1) / price) };
+  });
+  return { bids: side(-1), asks: side(1) };
+}
+export function perpCandles(id, interval, limit) {
+  const wave = candles({ last: PERPS[id][0] }, interval, limit);
+  // BTC moves on its own, so a price in BTC is not the price in dollars drawn to another scale.
+  const own = (x, k) => x * (id ? 1 : 1 + 0.02 * Math.sin((wave.length - k) / 3));
+  return wave.map((c, k) => {
+    const [o, cl] = [own(c.o, k), own(c.c, k + 1)];
+    return { t: c.t, o: e8(o), c: e8(cl), h: e8(Math.max(o, cl) * 1.004), l: e8(Math.min(o, cl) * 0.996), v: perpSize(id, 100 + 40 * (k % 7)) };
+  });
+}
+export const perpTrades = (id, limit) => trades({ last: PERPS[id][0] }, limit)
+  .map((t, k) => ({ price: e8(t.price), size: perpSize(id, 1 + k % 6), side: t.side, ts: t.ts }));
+
+// The perpetuals account of a wallet that keeps one: $10,000, two ETH
+// bought against BTC at 2,900, and an order on the book.
+export const perpAccount = {
+  settle: { ticker: 'USDC', decimals: 6, balance: '10000000000' }, realized_pnl_usd: '0', collateral: [], btc_pledge: null,
+  positions: [
+    { market_id: 0, size: '-5800000', entry_price: e8(100000), entry_funding: '0' },
+    { market_id: 1, size: '200000000', entry_price: e8(2900), entry_funding: '0' },
+  ],
+  orders: [{ order: 'perp-1', market_id: 20, priced_in: 'USD', side: 'buy', size: '500000', filled: '0', price: e8(3900) }],
+};

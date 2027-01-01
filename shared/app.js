@@ -65,9 +65,11 @@ export function rankConnectors({ connectors, isMobile = false, extensionPresent 
   return { primary, more };
 }
 
-// Every view's pages: the markets (index.html, and a pair's market.html) and the portfolio.
+// Every view's pages: the markets (index.html, and a pair's market.html), the perpetuals and the
+// portfolio.
 const MAIN = [
   ['index.html', 'Markets', 'market', ['market.html']],
+  ['perpetuals.html', 'Perpetuals', 'market', []],
   ['portfolio.html', 'Portfolio', 'market', []],
 ];
 // Developer-view rooms (shown only in developer mode).

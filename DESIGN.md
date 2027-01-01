@@ -14,9 +14,9 @@ trade settles; it names no rail. The developer view, shown while the wallet is i
 developer mode, adds one room per way of settling, each with its own book, never
 merged, colour-coded so the user always knows which settlement world they are in.
 
-## The default view: markets, a pair, the portfolio (accent: neutral blue)
+## The default view: markets, a pair, perpetuals, the portfolio (accent: neutral blue)
 
-Three pages, a trading terminal on Sequentia's market data. They are what every visitor
+Four pages, a trading terminal on Sequentia's market data. They are what every visitor
 sees unless the wallet is in developer mode or the site's override says otherwise
 (`?view=developer|default|wallet`, kept in the browser). Their words are in the
 default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
@@ -81,6 +81,14 @@ default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
   has elapsed; Balances shows available, in-order, and arriving figures; Trades show
   settlement state (`Sending`, `Sent`, `Received`, `Settled`); Order history lists
   completed or cancelled orders.
+- **Perpetuals** (`perpetuals.html`, `js/perpetuals-page.js`): `Tickers | Chart | Order Book &
+  Trades | Order Ticket` in the same four columns, for the 25 markets of `shared/perp-catalog.js`
+  in four classes, `?market=ETH-USD` or `?market=ETH-BTC`. `Priced in: USD | BTC` shows any
+  market but BTC itself against BTC: its book, its candles and its order are the market's and
+  BTC's put together, and the two fills pay one fee of 2 bps. The badge reads `Session open` or
+  `Market closed (collar)`. The ticket carries the account's margin health, `Pledge BTC` and
+  `Exit to wallet`. Every figure that is counted is a `BigInt` (`shared/perp-math.js`); a
+  float only draws. Its styles are the `.pp-` rules at the end of `shared/terminal.css`.
 - **Portfolio** (`portfolio.html`, `js/portfolio-page.js`): disconnected visitors see a
   single Connect Portfolio hero card; connected visitors see four KPI cards (`Total Value`,
   `Available`, `In Open Orders`, `Arriving`), a Top-5 + `Other` allocation rollup, an
@@ -250,8 +258,8 @@ link and tile are added by script then.
 ## What the site is
 
 Static ES modules, no bundler, no framework (house style). Served at
-`https://sequentiatestnet.com/dex/`. Pages: `index.html`, `market.html` and
-`portfolio.html` (the default view's markets, a pair and the portfolio), and in
+`https://sequentiatestnet.com/dex/`. Pages: `index.html`, `market.html`,
+`perpetuals.html` and `portfolio.html` (the default view), and in
 the developer view `rooms.html` (the room chooser), `lndex.html`,
 `onchain.html`, `confidential.html`, `channels.html`, and the developer-mode
 `leaves.html` and `pools.html`, over a
@@ -262,8 +270,8 @@ The wallet drives everything sensitive. The site builds and displays;
 the wallet signs, pays, and holds keys. With no wallet there, the site runs
 read-only and says how to get one.
 
-The markets, a pair and the portfolio are one page (`js/shell.js`): `index.html`,
-`market.html` and `portfolio.html` serve the same shell, and each is a view of it. A link
+The markets, a pair, perpetuals and the portfolio are one page (`js/shell.js`): `index.html`,
+`market.html`, `perpetuals.html` and `portfolio.html` serve the same shell, and each is a view of it. A link
 to one of them, a row of the Tickers panel, programmatic navigation through
 `go` (`js/nav.js`), and back and forward change the address with
 the History API and swap the view; no page loads, so the header and the wallet's
@@ -385,6 +393,10 @@ header and proof verification:
   a common confirmed height and halting immediately on any peer disagreement
   before an irreversible swap step.
 
+The perpetuals read `/seqob/v1/perp/markets` and `/seqob/v1/perp/market/<id>/` `orderbook`,
+`candles` and `trades` (`shared/perp-feed.js`). No relay serves them yet; until one does, the
+page says that prices are unavailable.
+
 `/seqob-chan` is reserved in `shared/book.js` for the planned P2P channel-offer
 book and is not deployed. Trades and orders never POST directly to a relay from
 the site; they go through the wallet's provider methods (`placeOrder`,
@@ -419,6 +431,10 @@ land there first, then in `sequentia-connect` for what it serves):
   invoice; the wallet does all of that behind the `dex*` methods, and
   `shared/provider.js` exposes only the methods the site actually calls so
   nothing sensitive can be reached from here by accident.
+- Called by the perpetuals, and in neither the provider's contract nor a wallet yet:
+  `getPerpAccount`, `placePerpOrder`, `cancelPerpOrder`, `pledgePerpBtc` and
+  `exitPerpAccount` (their fields: `shared/perp-feed.js`, `js/perpetuals-page.js`). The
+  page asks for each only of a wallet that lists it, and says so when one does not.
 - Planned: BTC HTLC fills for on-chain cross swaps, blinded PSET decode for
   the confidential approval screen.
 

@@ -1,0 +1,473 @@
+// Perpetuals (perpetuals.html): the four-column terminal over the 25 markets, in US dollars and
+// in BTC, its ticket, the pledge of bitcoin and the exit.
+import { test, expect, box, expectDarkChassis, expectNoSidewaysScroll, backgroundLuminance } from '../support/harness.mjs';
+
+const PAGE = '/perpetuals.html';
+const COLUMNS = ['#tickersSide', '#chartCard', '#bookCard', '#ticketCard'];
+const GROUPS = {
+  Crypto: ['BTC', 'ETH', 'SOL', 'SEQ', 'XRP', 'HYPE', 'ZEC', 'DOGE'],
+  Equities: ['NVDA', 'TSLA', 'MSTR', 'AAPL', 'AMZN', 'GOOGL', 'META', 'MSFT', 'COIN', 'HOOD'],
+  Indices: ['SP500', 'US100'],
+  Commodities: ['XAU', 'XAG', 'WTI', 'BRENT', 'COPPER'],
+};
+const ALL = Object.values(GROUPS).flat();
+// The same words pair.spec.mjs reads the default view for.
+const RAIL_WORDS = /(?<![a-z])(lightning|on[-_]?chain|covenant|leaf|leaves|round|operator|relay|atoms?|lndex|confidential|channels?|mempool|anchor|developer|rails?|htlc|rooms?|forfeit|submarine|maker|taker)(?![a-z])/gi;
+const railWords = async (page) => (await page.locator('body').innerText()).match(RAIL_WORDS) || [];
+
+const rows = (page) => page.locator('#tickers tr[data-market]:visible');
+const markets = (page) => rows(page).evaluateAll((all) => all.map((r) => r.dataset.market));
+const chip = (page, name) => page.locator(`#classChips button[data-c="${name}"]`);
+const pricedIn = (page, unit) => page.locator(`#pricedIn button[data-u="${unit}"]`);
+const requests = (page) => page.evaluate(() => window.perpRequests);
+
+async function ready(page) {
+  await expect(page.locator('#lastPrice')).not.toHaveText('-');
+  await expect(page.locator('#asks .row').first()).toBeAttached();
+  await expect(page.locator('#legend .t-leg-ohlc')).toBeAttached();
+}
+// Candles of both colours are on the canvas: a mounted chart can still be blank.
+async function expectCandles(page) {
+  const inked = (rgb) => page.locator('#priceChart canvas').evaluateAll((all, [r, g, b]) => all.reduce((n, c) => {
+    if (!c.width || !c.height) return n;
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    for (let i = 0; i < d.length; i += 4) if (d[i] === r && d[i + 1] === g && d[i + 2] === b) n++;
+    return n;
+  }, 0), rgb);
+  await expect.poll(() => inked([61, 220, 132]), 'pixels of rising candles').toBeGreaterThan(200);
+  await expect.poll(() => inked([255, 107, 122]), 'pixels of falling candles').toBeGreaterThan(200);
+}
+
+for (const wallet of [null, 'perps']) {
+  test.describe(wallet ? 'layout, wallet connected' : 'layout, no wallet', () => {
+    test.use({ wallet });
+    test('1440 by 900: four columns side by side, the chart the widest', async ({ page, open }) => {
+      await open(PAGE);
+      await ready(page);
+      await expect(page).toHaveTitle('100,000.00 BTC/USD perpetual · SeqDEX');
+      await expect(page.locator('#devNav a')).toHaveText(['Markets', 'Perpetuals', 'Portfolio']);
+      await expect(page.locator('#devNav a.on')).toHaveText('Perpetuals');
+
+      const columns = [];
+      for (const id of COLUMNS) { await expect(page.locator(id)).toBeVisible(); columns.push(await box(page.locator(id))); }
+      expect(columns[0].left).toBeGreaterThanOrEqual(0);
+      for (let i = 1; i < columns.length; i++) {
+        expect(columns[i].left, `${COLUMNS[i]} starts after ${COLUMNS[i - 1]} ends`).toBeGreaterThanOrEqual(columns[i - 1].right);
+        expect(Math.abs(columns[i].top - columns[0].top), `${COLUMNS[i]} is on the first row`).toBeLessThanOrEqual(1);
+        expect(Math.abs(columns[i].bottom - columns[0].bottom), `${COLUMNS[i]} ends with the others`).toBeLessThanOrEqual(1);
+      }
+      expect(columns[3].right).toBeLessThanOrEqual(1440);
+      for (const [i, c] of columns.entries()) {
+        expect(c.width, `${COLUMNS[i]} width`).toBeGreaterThanOrEqual(250);
+        expect(c.height, `${COLUMNS[i]} height`).toBeGreaterThanOrEqual(400);
+      }
+      expect(columns[1].width, 'the chart is the widest').toBe(Math.max(...columns.map((c) => c.width)));
+      expect((await box(page.locator('.t-mbar'))).bottom).toBeLessThanOrEqual(columns[0].top);
+      expect((await box(page.locator('.t-bottom'))).top).toBeGreaterThanOrEqual(columns[0].bottom);
+      await expectNoSidewaysScroll(page);
+      // Every control of the ticket stays inside it.
+      for (const b of await page.locator('#ticketCard button:visible').all()) {
+        const r = await box(b);
+        expect(r.right, await b.innerText()).toBeLessThanOrEqual(columns[3].right);
+        expect(await b.evaluate((e) => e.scrollWidth <= e.clientWidth + 1), await b.innerText()).toBe(true);
+      }
+    });
+  });
+}
+
+test('the chassis is as dark as the other pages\'', async ({ page, open }) => {
+  const shades = async () => {
+    const out = [];
+    for (const s of ['body', '.seq-topbar', '#chartCard', '#bookCard', '#ticketCard', '#tickersSide']) out.push(await backgroundLuminance(page.locator(s)));
+    return out;
+  };
+  await open('/market.html?pair=tSEQ-USDX');
+  await expect(page.locator('#asks .row').first()).toBeVisible();
+  const pair = await shades();
+  await page.locator('#devNav a', { hasText: 'Perpetuals' }).click();
+  await ready(page);
+  await expectDarkChassis(page, '#chartCard');
+  expect(await shades()).toEqual(pair);
+});
+
+test('all 25 markets are listed in their classes, and the chips and the search narrow them', async ({ page, open }) => {
+  await open(PAGE);
+  await ready(page);
+  expect(await markets(page)).toEqual(ALL.map((b) => b + '-USD'));
+  await expect(page.locator('#classChips button')).toHaveText(['All', 'Crypto', 'Equities', 'Indices', 'Commodities']);
+  await expect(page.locator('#tickers .pp-grp:visible')).toHaveText(Object.keys(GROUPS));
+  for (const r of await rows(page).all()) await expect(r.locator('.t-last-main')).not.toHaveText('-');
+  await expect(page.locator('#tickers tr[data-market="ETH-USD"]')).toContainText('3,000.00');
+  await expect(page.locator('#tickers tr[data-market="ETH-USD"] .t-chg.up')).toHaveText('+1.00%');
+
+  for (const [name, bases] of Object.entries(GROUPS)) {
+    await chip(page, name).click();
+    await expect(chip(page, name)).toHaveAttribute('aria-pressed', 'true');
+    expect(await markets(page)).toEqual(bases.map((b) => b + '-USD'));
+    await expect(page.locator('#tickers .pp-grp:visible')).toHaveText([name]);
+  }
+  await chip(page, 'All').click();
+  await expect(rows(page)).toHaveCount(25);
+  await page.locator('#tickers input[type="search"]').fill('gold');
+  expect(await markets(page)).toEqual(['XAU-USD']);
+  await page.locator('#tickers input[type="search"]').fill('nothing like it');
+  await expect(rows(page)).toHaveCount(0);
+  await expect(page.locator('#tickers')).toContainText('No market matches.');
+});
+
+test('every market opens from its row, with no page load, and back returns', async ({ page, open }) => {
+  await open(PAGE);
+  await ready(page);
+  await page.evaluate(() => { window.samePage = true; });
+  for (const base of ALL.slice(1)) {
+    await page.locator(`#tickers tr[data-market="${base}-USD"] .t-row-link`).click();
+    await expect(page.locator('#pairName')).toHaveText(base + '/USD');
+    await expect(page.locator('#asks .row')).toHaveCount(10);
+  }
+  await expect(page).toHaveURL(/\/perpetuals\.html\?market=COPPER-USD$/);
+  await page.goBack();
+  await expect(page.locator('#pairName')).toHaveText('BRENT/USD');
+  // The rest of a row opens it as its link does.
+  await page.locator('#tickers tr[data-market="ETH-USD"] td').last().click();
+  await expect(page.locator('#pairName')).toHaveText('ETH/USD');
+  await page.locator('#devNav a', { hasText: 'Portfolio' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Your Sequentia Portfolio' })).toBeVisible();
+  await page.goBack();
+  await expect(page.locator('#pairName')).toHaveText('ETH/USD');
+  expect(await page.evaluate(() => window.samePage)).toBe(true);
+});
+
+test('Priced in: USD or BTC switches the header, the book, the chart and the fee', async ({ page, open }) => {
+  await open(PAGE + '?market=ETH-USD');
+  await ready(page);
+  await expect(page.locator('.pp-unit')).toContainText('Priced in:');
+  await expect(page.locator('#pricedIn button')).toHaveText(['USD', 'BTC']);
+  await expect(pricedIn(page, 'USD')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#pairName')).toHaveText('ETH/USD');
+  await expect(page.locator('#lastPrice')).toHaveText('3,000.00');
+  await expect(page.locator('#hPrice')).toHaveText('Price (USD)');
+  await expect(page.locator('#asks .row').last().locator('.p-val')).toHaveText('3,001.50');
+  await expect(page.locator('#bids .row').first().locator('.p-val')).toHaveText('2,998.50');
+  await expectCandles(page);
+  await expect(page.locator('#priceChart a[href*="tradingview.com"]')).toBeVisible();
+  const legend = await page.locator('#legend .t-leg-ohlc').innerText();
+  await page.locator('#fSize').fill('1');
+  await expect(page.locator('#eValue')).toHaveText('$3,001.50');
+  await expect(page.locator('#eFee')).toHaveText('$0.6003');
+  await expect(page.locator('#fEstimate')).toContainText('Fee (2 bps)');
+  await expect(page.locator('#eHedge')).toHaveCount(0);
+
+  await pricedIn(page, 'BTC').click();
+  await ready(page);
+  await expect(page).toHaveURL(/market=ETH-BTC$/);
+  await expect(pricedIn(page, 'BTC')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#pairName')).toHaveText('ETH/BTC');
+  await expect(page.locator('#lastPrice')).toHaveText('0.0300000');
+  await expect(page.locator('#lastUsd')).toHaveText('≈ $3,000.00');
+  await expect(page.locator('#lastChange')).toHaveText('-0.98%');       // (1.01 / 1.02) - 1
+  await expect(page.locator('#hPrice')).toHaveText('Price (BTC)');
+  await expect(page.locator('#hTotal')).toHaveText('Total (BTC)');
+  // 3,001.50 against BTC's best bid, 99,950; 2,998.50 against its best ask, 100,050.
+  await expect(page.locator('#asks .row').last().locator('.p-val')).toHaveText('0.0300300');
+  await expect(page.locator('#bids .row').first().locator('.p-val')).toHaveText('0.0299700');
+  await expect(page.locator('#legend .t-leg-ohlc')).not.toHaveText(legend);
+  await expect(page.locator('#legend .t-leg-ohlc')).toContainText('C 0.0300000');
+  await expectCandles(page);
+  await expect(page.locator('#priceChart a[href*="tradingview.com"]')).toBeVisible();
+  await page.locator('#fSize').fill('1');
+  await expect(page.locator('#eValue')).toHaveText('0.03003002 BTC');
+  await expect(page.locator('#eHedge')).toHaveText('0.03003002 BTC');
+  await expect(page.locator('#fEstimate')).toContainText('Single fee (2 bps)');
+  await expect(page.locator('#eFee')).toHaveText('0.00000601 BTC');     // once: not 0.00001202
+  await page.locator('#bookTabs button[data-b="trades"]').click();
+  await expect(page.locator('#trades .row').first()).toContainText('0.03');
+
+  // The 24 pairs against BTC: every market but BTC itself.
+  expect(await markets(page)).toEqual(ALL.slice(1).map((b) => b + '-BTC'));
+  await page.goBack();
+  await expect(page.locator('#pairName')).toHaveText('ETH/USD');
+  await expect(rows(page)).toHaveCount(25);
+});
+
+test('BTC prices start at a market that has them, and an address opens one', async ({ page, open }) => {
+  await open(PAGE);
+  await ready(page);
+  await pricedIn(page, 'BTC').click();
+  await expect(page.locator('#pairName')).toHaveText('ETH/BTC');
+  await open(PAGE + '?market=xau-btc');
+  await expect(page.locator('#pairName')).toHaveText('XAU/BTC');
+  await expect(page.locator('#lastPrice')).toHaveText('0.0400000');
+  await open(PAGE + '?market=BTC-BTC');
+  await expect(page.locator('#pairName')).toHaveText('BTC/USD');
+});
+
+test('the badge says whether the session is open, and a closed market keeps to its collar', async ({ page, open }) => {
+  await open(PAGE + '?market=ETH-USD');
+  await ready(page);
+  const badge = page.locator('#sessionBadge');
+  await expect(badge).toHaveText('Session open');
+  await expect(page.locator('#levValue')).toHaveText('5x of 25x');
+  await page.locator('#tickers tr[data-market="SP500-USD"] .t-row-link').click();
+  await expect(badge).toHaveText('Session open');
+  await page.locator('#tickers tr[data-market="TSLA-USD"] .t-row-link').click();
+  await expect(badge).toHaveText('Market closed (collar)');
+  await expect(badge).toHaveAttribute('title', /within 5% of the last price, at half the leverage/);
+  await expect(page.locator('#levValue')).toHaveText('5x of 10x');
+  await expect(page.locator('#tickers tr[data-market="TSLA-USD"] .t-badge')).toHaveText('Closed');
+  await expect(page.locator('#tickers .t-badge:visible')).toHaveCount(10);
+
+  await page.locator('#type-limit').click();
+  await page.locator('#fSize').fill('1');
+  await page.locator('#fPrice').fill('316');
+  await expect(page.locator('#fEstimate')).toContainText('between $285.0000 and $315.0000');
+  await page.locator('#fPrice').fill('315');
+  await expect(page.locator('#fEstimate')).not.toContainText('between');
+});
+
+for (const wallet of [null, 'user', 'perps']) {
+  test.describe(`default copy, ${wallet || 'no'} wallet`, () => {
+    test.use({ wallet });
+    test('names no rail anywhere on the page', async ({ page, open }) => {
+      for (const market of ['ETH-USD', 'TSLA-BTC']) {
+        await open(`${PAGE}?market=${market}`);
+        await ready(page);
+        if (wallet) await expect(page.locator('#btnConnect')).toHaveClass(/\bok\b/);
+        for (const t of ['market', 'limit']) {
+          await page.locator('#type-' + t).click();
+          await page.locator('#fSize').fill('0.5');
+          expect(await railWords(page), `${market}, ${t}`).toEqual([]);
+        }
+        await page.locator('#bookTabs button[data-b="trades"]').click();
+        await page.locator('#posTabs button[data-p="orders"]').click();
+        await page.locator('#pledgeBtn').click();
+        await page.locator('#pledgeAmount').fill('0.1');
+        expect(await railWords(page), `${market}, trades, orders and the pledge`).toEqual([]);
+        // Nor in what shows on hover, nor an em or en dash.
+        const titles = await page.locator('#view [title], #pledgeModal [title]').evaluateAll((all) => all.map((e) => e.title).join('\n'));
+        expect(titles.match(RAIL_WORDS) || []).toEqual([]);
+        expect(titles + await page.locator('#view').innerText() + await page.locator('#pledgeModal').innerText()).not.toMatch(/[\u2013\u2014]/);
+      }
+    });
+  });
+}
+
+test('without a wallet the pledge opens, counts and closes, and the exit is off', async ({ page, open }) => {
+  await open(PAGE);
+  await ready(page);
+  const modal = page.locator('#pledgeModal'), opener = page.locator('#pledgeBtn');
+  await expect(page.locator('#exitBtn')).toBeDisabled();
+  await opener.click();
+  await expect(modal).toBeVisible();
+  await expect(modal).toHaveAttribute('aria-modal', 'true');
+  await expect(page.getByRole('heading', { name: 'Pledge BTC as collateral' })).toBeVisible();
+  await expect(page.locator('#pledgeAmount')).toBeFocused();
+  await page.locator('#pledgeAmount').fill('0.25');
+  await expect(page.locator('#pledgeWorth')).toHaveText('$25,000.00');
+  await expect(page.locator('#pledgeCounts')).toHaveText('$22,500.00');
+  await page.locator('#pledgeAmount').fill('0.0004');
+  await expect(modal).toContainText('The smallest amount is 0.00050000 BTC.');
+  // By Escape, by its cross, by Cancel and by a click beside it; the focus goes back each time.
+  for (const shut of [() => page.keyboard.press('Escape'), () => modal.locator('.cm-close').click(), () => page.locator('#pledgeCancel').click(), () => modal.click({ position: { x: 5, y: 5 } })]) {
+    if (!await modal.count()) await opener.click();
+    await expect(modal).toBeVisible();
+    await shut();
+    await expect(modal).toHaveCount(0);
+    await expect(opener).toBeFocused();
+  }
+  // It does not outlive the view.
+  await opener.click();
+  await page.goBack();
+  await expect(modal).toHaveCount(0);
+});
+
+test('without a wallet the ticket offers to connect one', async ({ page, open }) => {
+  await open(PAGE);
+  await ready(page);
+  await expect(page.locator('#healthBox')).toContainText('Connect a wallet to see your margin.');
+  await page.locator('#fGo').click();
+  await expect(page.locator('#connectModal .cm-opt').first()).toBeVisible();
+});
+
+test.describe('a wallet that does not offer perpetuals', () => {
+  test.use({ wallet: 'user' });
+  test('is told so, and is asked for nothing', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-USD');
+    await ready(page);
+    await expect(page.locator('#healthBox')).toContainText('This wallet does not offer perpetuals yet.');
+    await page.locator('#fSize').fill('1');
+    await expect(page.locator('#eFee')).toHaveText('$0.6003');
+    await expect(page.locator('#fGo')).toBeDisabled();
+    await expect(page.locator('#exitBtn')).toBeDisabled();
+    await page.locator('#pledgeBtn').click();
+    await page.locator('#pledgeAmount').fill('0.1');
+    await expect(page.locator('#pledgeGo')).toBeDisabled();
+  });
+});
+
+test.describe('a wallet that offers perpetuals', () => {
+  test.use({ wallet: 'perps' });
+
+  test('margin health, leverage and positions, in dollars and in BTC', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-USD');
+    await ready(page);
+    // 10,000 and 200 of result; 2% of 6,000 and 1.25% of 5,800 to keep.
+    await expect(page.locator('#mEquity')).toHaveText('$10,200.00');
+    await expect(page.locator('#mAvail')).toHaveText('$9,815.00');
+    await expect(page.locator('#mLev')).toHaveText('1.16x');
+    await expect(page.locator('#healthBar')).toHaveAttribute('aria-valuenow', '98');
+    await expect(page.locator('#posTabs button')).toHaveText(['Positions (2)', 'Open orders (1)']);
+    const eth = page.locator('#posBox tr[data-position="ETH-USD"]');
+    await expect(eth).toContainText('Long');
+    await expect(eth).toContainText('$200.00');
+    await expect(page.locator('#levTabs button')).toHaveText(['1x', '5x', '10x', '20x', '25x']);
+
+    await pricedIn(page, 'BTC').click();
+    await expect(page.locator('#mEquity')).toHaveText('0.10200000 BTC');
+    await expect(page.locator('#posBox th').nth(6)).toHaveText('PnL (BTC)');
+    await expect(eth).toContainText('0.00200000 BTC');
+  });
+
+  test('an order is asked of the wallet in whole units, in dollars and in BTC', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-USD');
+    await ready(page);
+    await page.locator('#fSize').fill('1');
+    await page.locator('#levTabs button', { hasText: '10x' }).click();
+    await expect(page.locator('#eMargin')).toHaveText('$300.15');
+    await page.locator('#fGo').click();
+    await expect(page.locator('#fStatus')).toHaveText('Filled 1 ETH in ETH/USD.');
+    await expect(page.locator('#fSize')).toHaveValue('');
+    await pricedIn(page, 'BTC').click();
+    await ready(page);
+    await page.locator('#side-sell').click();
+    await page.locator('#type-limit').click();
+    await page.locator('#fPrice').fill('0.031');
+    await page.locator('#fSize').fill('1.5');
+    await page.locator('#fGo').click();
+    await expect.poll(() => requests(page).then((r) => r.length)).toBe(2);
+    expect(await requests(page)).toEqual([
+      { method: 'placePerpOrder', params: { market_id: 1, side: 'buy', type: 'market', size: '100000000', priced_in: 'USD', price: '303151500000', price_decimals: 8, rest: false, reduce_only: false, leverage: 10 } },
+      { method: 'placePerpOrder', params: { market_id: 1, side: 'sell', type: 'limit', size: '150000000', priced_in: 'BTC', price: '31000000000', price_decimals: 12, rest: true, reduce_only: false, leverage: 10 } },
+    ]);
+  });
+
+  test('what the margin does not cover is not sent, and Max is covered', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-BTC');
+    await expect(page.locator('#mAvail')).toBeVisible();
+    await ready(page);
+    await page.locator('#fSize').fill('40');
+    await expect(page.locator('#fEstimate')).toContainText('Not enough margin at 5x.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+    for (const unit of ['BTC', 'USD']) {
+      await pricedIn(page, unit).click();
+      await ready(page);
+      for (const lev of ['1x', '25x']) {
+        await page.locator('#levTabs button', { hasText: new RegExp(`^${lev}$`) }).click();
+        await page.locator('#fPcts button', { hasText: 'Max' }).click();
+        await expect(page.locator('#fSize')).not.toHaveValue('');
+        await expect(page.locator('#fGo'), `${unit} at ${lev}`).toBeEnabled();
+      }
+    }
+  });
+
+  test('a position closes with a reduce-only order, never a larger one', async ({ page, open }) => {
+    await open(PAGE + '?market=XAU-USD');
+    await expect(page.locator('#posBox tr[data-position]')).toHaveCount(2);
+    await page.locator('#posBox tr[data-position="ETH-USD"] button').click();
+    await expect(page.locator('#pairName')).toHaveText('ETH/USD');
+    await expect(page.locator('#fSize')).toHaveValue('2');
+    await expect(page.locator('#side-sell')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#optReduce')).toBeChecked();
+    await expect(page.locator('#fGo')).toBeEnabled();
+    await page.locator('#fSize').fill('2.1');
+    await expect(page.locator('#fEstimate')).toContainText('This is more than the position it reduces.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+  });
+
+  test('the pledge, the exit and a cancel are one request each to the wallet', async ({ page, open }) => {
+    await open(PAGE);
+    await expect(page.locator('#mEquity')).toBeVisible();
+    await page.locator('#pledgeBtn').click();
+    await page.locator('#pledgeAmount').fill('0.6');
+    await expect(page.locator('#pledgeEstimate')).toContainText('more BTC than your wallet has');
+    await expect(page.locator('#pledgeGo')).toBeDisabled();
+    await page.locator('#pledgeAmount').fill('0.25');
+    await expect(page.locator('#pledgeAfter')).toHaveText('$32,315.00');
+    await page.locator('#pledgeGo').click();
+    await expect(page.locator('#pledgeModal')).toHaveCount(0);
+    await expect(page.locator('#fStatus')).toContainText('0.25000000 BTC is being pledged.');
+    await page.locator('#exitBtn').click();
+    await expect(page.locator('#fStatus')).toContainText('Exit started.');
+    await page.locator('#posTabs button[data-p="orders"]').click();
+    await page.locator('#posBox tr[data-order="perp-1"] button').click();
+    await expect(page.locator('#fStatus')).toHaveText('Your order was cancelled.');
+    expect(await requests(page)).toEqual([
+      { method: 'pledgePerpBtc', params: { sats: '25000000' } },
+      { method: 'exitPerpAccount', params: {} },
+      { method: 'cancelPerpOrder', params: { order: 'perp-1' } },
+    ]);
+  });
+});
+
+test.describe('with no prices to read', () => {
+  test.use({ wallet: 'perps' });
+  test('the page says so, shows no figure and sends nothing', async ({ page, open }) => {
+    await page.route('**/v1/perp/**', (route) => route.fulfill({ json: {} }));
+    await open(PAGE + '?market=ETH-USD');
+    await expect(page.locator('#sessionBadge')).toHaveText('Prices unavailable');
+    await expect(page.locator('#bookErrBar')).toContainText('Order book unavailable.');
+    await expect(rows(page)).toHaveCount(25);
+    await expect(page.locator('#lastPrice')).toHaveText('-');
+    await page.locator('#fSize').fill('1');
+    await expect(page.locator('#fEstimate')).toContainText('Prices are unavailable right now.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+    await page.unroute('**/v1/perp/**');
+    await page.locator('#bookErrBar button').click();
+    await ready(page);
+    await expect(page.locator('#fGo')).toBeEnabled();
+  });
+});
+
+test.describe('390 pixels wide', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  for (const wallet of [null, 'perps']) {
+    test.describe(wallet ? 'wallet connected' : 'no wallet', () => {
+      test.use({ wallet });
+      test('nothing scrolls sideways on any tab, sheet, drawer or dialog', async ({ page, open }) => {
+        for (const market of ['BTC-USD', 'COPPER-BTC']) {
+          await open(`${PAGE}?market=${market}`);
+          await ready(page);
+          await expect(page.locator('#chartCard')).toBeVisible();
+          await expect(page.locator('#bookCard')).toBeHidden();
+          await expect(page.locator('#tickersSide')).toBeHidden();
+          await expectNoSidewaysScroll(page);
+          await page.locator('#mobTabs button[data-m="book"]').tap();
+          await expect(page.locator('#asks .row').last()).toBeVisible();
+          await expect(page.locator('#chartCard')).toBeHidden();
+          await expectNoSidewaysScroll(page);
+          await page.locator('#mobTabs button[data-m="trades"]').tap();
+          await expect(page.locator('#trades .row').first()).toBeVisible();
+          await expectNoSidewaysScroll(page);
+
+          await page.locator('#phBuy').tap();
+          await expect(page.locator('#ticketCard')).toHaveClass(/\bopen\b/);
+          await page.locator('#fSize').fill('1');
+          await expectNoSidewaysScroll(page);
+          await page.locator('#pledgeBtn').tap();
+          await expect(page.locator('#pledgeModal')).toBeVisible();
+          const dialog = await box(page.locator('#pledgeModal .cm-dialog'));
+          expect(dialog.left).toBeGreaterThanOrEqual(0);
+          expect(dialog.right).toBeLessThanOrEqual(390);
+          await expectNoSidewaysScroll(page);
+          await page.locator('#pledgeModal .cm-close').tap();
+          await page.locator('#sheetClose').tap();
+          await expect(page.locator('#fGo')).not.toBeInViewport();
+
+          await page.locator('#pairSwitchBtn').tap();
+          await expect(page.locator('#tickersSide')).toBeVisible();
+          await expectNoSidewaysScroll(page);
+          await page.locator('#tickersClose').tap();
+        }
+      });
+    });
+  }
+});
