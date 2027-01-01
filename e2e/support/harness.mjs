@@ -29,17 +29,32 @@ export const test = base.extend({
   },
 
   // Opens one of the site's pages.
-  open: async ({ page, site, wallet, problems }, use) => {
-    page.on('pageerror', (e) => problems.push(`page error: ${e.stack || e.message}`));
-    page.on('console', (m) => {
-      // The site reports an exception it caught in a view or a wallet handler as a warning.
-      const caught = m.type() === 'warning' && /^\[(store|provider)\]/.test(m.text());
-      if (m.type() === 'error' || caught) problems.push(`console ${m.type()}: ${m.text()} (${m.location().url})`);
-    });
-    await page.route('**/*', async (route) => {
-      const url = new URL(route.request().url());
+  open: async ({ context, page, site, wallet, problems }, use) => {
+    const attach = (p) => {
+      p.on('pageerror', (e) => problems.push(`page error: ${e.stack || e.message}`));
+      p.on('console', (m) => {
+        // The site reports an exception it caught in a view or a wallet handler as a warning.
+        const caught = m.type() === 'warning' && /^\[(store|provider)\]/.test(m.text());
+        if (m.type() === 'error' || caught) problems.push(`console ${m.type()}: ${m.text()} (${m.location().url})`);
+      });
+      p.on('response', (res) => {
+        const url = new URL(res.url());
+        if (url.origin === site.origin && res.status() >= 400) {
+          problems.push(`unexpected HTTP ${res.status()}: ${res.request().method()} ${url.href}`);
+        }
+      });
+    };
+    attach(page);
+    context.on('page', attach);
+    await context.route('**/*', async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
       const own = url.origin === site.origin;
       if ((own || url.origin === RELAY_HOST) && isRelayPath(url.pathname)) {
+        if (req.method() !== 'GET' && req.method() !== 'HEAD') {
+          problems.push(`unexpected relay method: ${req.method()} ${url.href}`);
+          return route.abort();
+        }
         const json = answer(url);
         if (json) return route.fulfill({ json, headers: { 'access-control-allow-origin': '*' } });
       } else if (own && url.pathname === LOGO) {
@@ -47,10 +62,10 @@ export const test = base.extend({
       } else if (own) {
         return route.continue();
       }
-      problems.push(`request outside the fixtures: ${route.request().method()} ${url.href}`);
+      problems.push(`request outside the fixtures: ${req.method()} ${url.href}`);
       return route.abort();
     });
-    await page.routeWebSocket(/.*/, (ws) => {
+    await context.routeWebSocket(/.*/, (ws) => {
       problems.push(`websocket outside the fixtures: ${ws.url()}`);
       ws.close();
     });
@@ -94,7 +109,7 @@ export async function expectNoSidewaysScroll(page) {
   expect(inner).toBe(page.viewportSize().width);
   expect(scroll, 'document width').toBeLessThanOrEqual(inner + 1);
   const clipped = await page.locator('.t-card:visible').evaluateAll((cards) => cards
-    .filter((c) => getComputedStyle(c).overflowX === 'hidden' && c.scrollWidth > c.clientWidth + 1)
+    .filter((c) => ['hidden', 'clip'].includes(getComputedStyle(c).overflowX) && c.scrollWidth > c.clientWidth + 1)
     .map((c) => `${c.id || c.className}: ${c.scrollWidth} in ${c.clientWidth}`));
   expect(clipped, 'cards that cut off their content').toEqual([]);
 }

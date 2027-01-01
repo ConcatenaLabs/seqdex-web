@@ -1,7 +1,7 @@
 // A phone's width: nothing scrolls sideways on Markets or on a pair.
 import { test, expect, box, expectNoSidewaysScroll } from '../support/harness.mjs';
 
-test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
 test('Markets fits 390 pixels', async ({ page, open }) => {
   await open('/');

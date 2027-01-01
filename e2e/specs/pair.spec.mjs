@@ -6,7 +6,7 @@ const COLUMNS = ['#tickersSide', '#chartCard', '#bookCard', '#ticketCard'];
 
 // Words of a rail or of developer mode, none of which the default view shows (DESIGN.md, "No
 // rail on the page"). The list is the one the extension's test/market/drive.mjs reads for.
-const RAIL_WORDS = /\b(lightning|on-chain|onchain|covenant|leaf|leaves|round|operator|relay|atoms?|lndex|confidential|channels?|mempool|anchor|developer|rails?|htlc|rooms?|forfeit|submarine|maker|taker)\b/gi;
+const RAIL_WORDS = /(?<![a-z])(lightning|on[-_]?chain|covenant|leaf|leaves|round|operator|relay|atoms?|lndex|confidential|channels?|mempool|anchor|developer|rails?|htlc|rooms?|forfeit|submarine|maker|taker)(?![a-z])/gi;
 const railWords = async (page) => (await page.locator('body').innerText()).match(RAIL_WORDS) || [];
 
 async function ready(page) {
