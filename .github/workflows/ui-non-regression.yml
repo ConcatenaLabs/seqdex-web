@@ -1,0 +1,36 @@
+# The browser checks (e2e/) on every pull request and on master: each page of the site in
+# Chromium, on a relay mocked from fixed data, with no live host. The unit tests have their own
+# workflow (tests.yml) and need no browser.
+name: UI non-regression
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run e2e
+      - name: Keep the screenshots and traces of a failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-non-regression-results
+          path: e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 14

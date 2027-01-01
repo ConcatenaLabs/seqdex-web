@@ -1,0 +1,16 @@
+{
+  "name": "seqdex-web-e2e",
+  "private": true,
+  "description": "Mocked-relay browser checks for the SeqDEX site. Nothing here is served or shipped.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check": "find . -name node_modules -prune -o -name '*.mjs' -print0 | xargs -0 -n1 node --check",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
