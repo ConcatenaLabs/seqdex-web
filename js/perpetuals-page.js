@@ -519,6 +519,7 @@ export function mountPerpetuals(root, life) {
     // a better bid ratio requires a larger BTC buy hedge than the limit-price preview.
     let [own, hedge] = quote.fills.map((x) => reducesPosition(positionIn(x.marketId), x.delta));
     let improvesHedge = false;
+    let improvedQuote = null;
     if (inBtc() && type === 'limit' && !buy) {
       const bestBid = books.shown.bids[0];
       if (bestBid && bestBid.price > limit) {
@@ -527,6 +528,7 @@ export function mountPerpetuals(root, life) {
           if (improved && !reducesPosition(positionIn(improved.fills[1].marketId), improved.fills[1].delta)) {
             hedge = false;
             improvesHedge = true;
+            improvedQuote = improved;
           }
         } catch {
           hedge = false;
@@ -548,7 +550,22 @@ export function mountPerpetuals(root, life) {
       if (!before || !out.after) return { ...out, why: 'Your margin cannot be counted right now.' };
       if (step.account.settleBalance < 0n) out.why ||= `Not enough ${acct.data.settleTicker} for the fee.`;
       // Only an order that does nothing but reduce skips this: one that reverses a position opens another.
-      if ((step.increases || improvesHedge) && (out.after.available < 0n || before.available < out.needed + fee * acct.data.settleScale)) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
+      if (step.increases && (out.after.available < 0n || before.available < out.needed + fee * acct.data.settleScale)) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
+      if (improvesHedge) {
+        if (!improvedQuote) {
+          out.why ||= `Not enough margin at ${leverage}x.`;
+          out.short = true;
+        } else {
+          const impFee = compositeFeeAtoms(improvedQuote.fills, { settleScale: acct.data.settleScale });
+          const impNeeded = ceilDiv(improvedQuote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: f.sessionOpen }), BPS);
+          let impStep = null;
+          try { impStep = applyFills(acct.data, improvedQuote.fills, feeds); } catch { /* a position has no price */ }
+          const impAfter = impStep && healthOf(impStep.account);
+          if (!impAfter) return { ...out, why: 'Your margin cannot be counted right now.' };
+          if (impStep.account.settleBalance < 0n) out.why ||= `Not enough ${acct.data.settleTicker} for the fee.`;
+          if (impAfter.available < 0n || before.available < impNeeded + impFee * acct.data.settleScale) { out.why ||= `Not enough margin at ${leverage}x.`; out.short = true; }
+        }
+      }
     }
     out.params = {
       market_id: m.id, side, type, size: quote.filled.toString(), priced_in: cur.pricedIn,
