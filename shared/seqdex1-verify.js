@@ -814,6 +814,9 @@ export function finalityDigest(genesis, height, epoch, blockHash) {
 
 // The least number of seats that certify a block on a committee of `totalSeats`.
 export function finalityQuorum(totalSeats, rule = QUORUM_CONSENSUS) {
+  if (typeof totalSeats !== 'bigint' && !Number.isSafeInteger(totalSeats)) {
+    fail('FINALITY_COMMITTEE_INVALID', 'Committee seat count must be a bigint or safe integer');
+  }
   const k = BigInt(totalSeats);
   if (k <= 0n) fail('FINALITY_COMMITTEE_INVALID', 'Committee has no seats');
   const majority = k / 2n + 1n + (k % 2n);

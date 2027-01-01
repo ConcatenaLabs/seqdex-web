@@ -843,6 +843,8 @@ test('posfinproof: consensus majority by default, two thirds opt-in', async () =
     assert.equal(finalityQuorum(k, QUORUM_TWO_THIRDS), twoThirds, `two thirds of ${k}`);
   }
   refuses('no seats', 'FINALITY_COMMITTEE_INVALID', () => finalityQuorum(0));
+  refuses('unsafe number', 'FINALITY_COMMITTEE_INVALID', () => finalityQuorum(9007199254740993));
+  assert.equal(finalityQuorum(9007199254740993n), 4503599627370498n);
   refuses('unknown rule', 'SEQDEX1_POLICY', () => finalityQuorum(3, 'half'));
 
   const signedBy = (seats, quorumRule) => {
