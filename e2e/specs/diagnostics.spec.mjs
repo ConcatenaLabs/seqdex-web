@@ -1,5 +1,6 @@
 // The diagnostics of the developer rooms: what the light verifier makes of a funded SEQDEX1 offer, and
 // what the live relay serves. They are drawn only while the wallet is in developer mode.
+import { readFileSync } from 'node:fs';
 import { test, expect, expectDarkChassis, expectNoSidewaysScroll } from '../support/harness.mjs';
 import { perpQuotes, registry, wallet as holdings } from '../support/fixtures.mjs';
 import { DRIP, fundingTx } from '../support/funding.mjs';
@@ -7,6 +8,8 @@ import { DRIP, fundingTx } from '../support/funding.mjs';
 const TX = fundingTx();
 const API = 'https://sequentiatestnet.com/api';
 const CROSS = '/seqob/v1/perp/cross';
+// A whole crossing, as seqobd took it.
+const CROSSING = JSON.parse(readFileSync(new URL('../../test/vectors/perp-relay.json', import.meta.url), 'utf8')).cross.request;
 const row = (page, key) => page.locator(`#diagRows [data-check="${key}"]`);
 const states = (page) => page.locator('#diagRows [data-check]').evaluateAll((all) => Object.fromEntries(all.map((r) => [r.dataset.check, r.querySelector('.pill').textContent])));
 // The one Sequentia peer a visitor has, answering for `tx`.
@@ -127,7 +130,12 @@ test.describe('wallet in developer mode', () => {
     await page.locator('#diagCrossRun').click();
     await expect(page.locator('#diagCrossStatus')).toHaveText('A crossing has no field note.');
     expect(sent).toEqual([]);
-    const text = '{"terms": {"A": {"Prev": {"Positions": [{"EntryFunding": 123456789012345678901234567890}]}}}}';
+    await page.locator('#diagCross').fill('{"terms":{"A":{},"B":{}}}');
+    await page.locator('#diagCrossRun').click();
+    await expect(page.locator('#diagCrossStatus')).toHaveText('The crossing has no Signer in A.');
+    expect(sent).toEqual([]);
+    const text = CROSSING.replace('"EntryFunding":0', '"EntryFunding": 123456789012345678901234567890');
+    expect(text).not.toBe(CROSSING);
     await page.locator('#diagCross').fill(text);
     await page.locator('#diagCrossRun').click();
     await expect(page.locator('#diagCrossStatus')).toHaveText(`The two sides fit (locked). They sign ${'a1'.repeat(32)} and ${'b2'.repeat(32)}.`);
@@ -167,10 +175,32 @@ test.describe('wallet in developer mode', () => {
     const sent = [];
     page.on('request', (r) => { if (r.method() === 'POST') sent.push(r.url()); });
     await open('/rooms.html');
-    await page.locator('#diagCross').fill('{"terms":{}}');
+    await page.locator('#diagCross').fill(CROSSING);
     await page.evaluate(() => { window.walletAnswers.getWalletMode = { mode: 'user' }; });
     await page.locator('#diagCrossRun').click();
     await drawn(page, false);
+    await page.waitForLoadState('networkidle');
+    expect(sent).toEqual([]);
+  });
+
+  test('a crossing is not sent on an answer that something newer overtook', async ({ page, open }) => {
+    const sent = [];
+    page.on('request', (r) => { if (r.method() === 'POST') sent.push(r.url()); });
+    await withEvents(page);
+    await open('/rooms.html');
+    await drawn(page, true);
+    await page.locator('#diagCross').fill(CROSSING);
+    await page.evaluate(() => {
+      const ask = window.sequentia.request;
+      window.sequentia.request = (r) => (r.method === 'getWalletMode' ? new Promise((done) => { window.answerMode = () => done({ mode: 'developer' }); }) : ask(r));
+    });
+    await page.locator('#diagCrossRun').click();
+    await expect.poll(() => page.evaluate(() => typeof window.answerMode)).toBe('function');
+    // The same mode heard meanwhile: the panels stay, and the older answer still counts for nothing.
+    await tell(page, 'developer');
+    await page.evaluate(() => window.answerMode());
+    await expect(page.locator('#diagCrossStatus')).toHaveText('The wallet changed its mode. Nothing was sent.');
+    await drawn(page, true);
     await page.waitForLoadState('networkidle');
     expect(sent).toEqual([]);
   });
@@ -240,7 +270,7 @@ test.describe('wallet in developer mode', () => {
       await expect(page.locator('#diagMakers')).toContainText('Not served by this relay.');
       await expect(page.locator('#diagLocks')).toContainText('Unavailable right now.');
       await expect(page.locator('#diagQuotes')).toContainText('None right now.');
-      await page.locator('#diagCross').fill('{"terms":{}}');
+      await page.locator('#diagCross').fill(CROSSING);
       await page.locator('#diagCrossRun').click();
       await expect(page.locator('#diagCrossStatus')).toHaveText('envelope is for another chain');
     });

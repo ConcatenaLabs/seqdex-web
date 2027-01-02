@@ -204,3 +204,19 @@ test('every input that carries the mark is answered for', async () => {
   assert.deepEqual(disclosuresOf([plain, good]).map((f) => [f.input, f.disclosure.vout, f.error]), [[1, 0, null]]);
   assert.throws(() => disclosuresOf([plain, []]), { code: 'SEQDEX1_ABSENT' });
 });
+
+test('an output claimed by many inputs is refused to each of them, in few words', () => {
+  const good = [new Uint8Array(64).fill(9), hexToBytes(TX.tapscript), Uint8Array.from([0xc4, ...new Uint8Array(32).fill(5)])];
+  const said = (n) => {
+    const found = disclosuresOf(Array(n).fill(good));
+    assert.deepEqual(found.map((f) => f.input), Array.from({ length: n }, (_, i) => i));
+    assert.ok(found.every((f) => f.error.code === 'SEQDEX1_DUPLICATE_OUTPUT'));
+    const [message, ...others] = new Set(found.map((f) => f.error.message));
+    assert.deepEqual(others, []);
+    return message;
+  };
+  assert.equal(said(2), 'Output 0 is claimed by inputs 0 and 1');
+  assert.equal(said(4), 'Output 0 is claimed by inputs 0 and 1 and 2 and 3');
+  assert.equal(said(5), 'Output 0 is claimed by inputs 0 and 1 and 2 and 3 and 1 more');
+  assert.equal(said(2000), 'Output 0 is claimed by inputs 0 and 1 and 2 and 3 and 1996 more');
+});

@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  bookOfQuotes, checkCross, fetchLocks, fetchMakers, fetchQuotes, live, parseCross, parseExact, parseLocks, parseMakers, parseQuotes,
+  bookOfQuotes, checkCross, fetchLocks, fetchMakers, fetchQuotes, live, parseCross, parseExact, parseLocks, parseMakers, parseQuotes, whole,
 } from '../shared/perp-relay.js';
 import { fetchBook } from '../shared/perp-feed.js';
 import { RATIO_ONE, impliedBtcBook, isCrossed, quoteOrder } from '../shared/perp-math.js';
@@ -118,7 +118,7 @@ test('one quote above another maker\'s ask costs no level, and nothing is priced
 // ---- long numbers ----
 test('numbers past 2^53 are read from the text to the last digit', async () => {
   assert.deepEqual(parseExact('{"a":9007199254740993,"b":-9007199254740993,"c":123456789012345,"d":1.2345678901234567,"e":1234567890123456e2,"f":[40000000000000000, true,null]}'),
-    { a: '9007199254740993', b: '-9007199254740993', c: 123456789012345, d: 1.2345678901234567, e: 1234567890123456e2, f: ['40000000000000000', true, null] });
+    { a: '9007199254740993', b: '-9007199254740993', c: 123456789012345, d: '1.2345678901234567', e: '1234567890123456e2', f: ['40000000000000000', true, null] });
   // Digits in a text or a name stay there, whatever its escapes.
   for (const j of [{ 'x\\"9007199254740993': '9007199254740993' }, { a: '\\', b: ':9007199254740993,"c":1' }, { 9007199254740993n: 1 }]) assert.deepEqual(parseExact(JSON.stringify(j)), j);
   for (const text of ['', '{9007199254740993:1}', '[00009007199254740993]', '[9007199254740993', '[9007199254740993 1]']) assert.throws(() => parseExact(text), SyntaxError, text);
@@ -135,6 +135,25 @@ test('numbers past 2^53 are read from the text to the last digit', async () => {
   assert.deepEqual([q.price, q.size], [9007199254740993n, 9999999999999999n]);
   const most = copy(LIVE.makers); Object.assign(most.makers[0], { ReserveAtoms: '40000000000000000', LiqBondAtoms: 1e15 });
   assert.deepEqual([parseMakers(most)[0].reserve, parseMakers(most)[0].liquidationBond], [4n * 10n ** 16n, 10n ** 15n]);
+});
+
+test('a number with a fraction or an exponent is no whole one, though it would round to one', () => {
+  const odd = ['99999999.999999999', '1.99999999999999999', '1e-400', '1.0', '1e3', '1E3', '100e-2', '-0.0', '9007199254740993.0'];
+  for (const n of odd) {
+    assert.deepEqual(parseExact(`{"a":${n},"b":[${n},1],"c":"${n}"}`), { a: n, b: [n, 1], c: n });
+    assert.throws(() => whole(parseExact(n)), /not a whole number/, n);
+    assert.throws(() => whole(parseExact(n), { signed: true }), /not a whole number/, n);
+  }
+  // Each field of an entry that is a whole number, by the text of the answer.
+  const swap = (wire, name, n) => { const t = JSON.stringify(wire), to = t.replace(new RegExp(`"${name}":\\d+`), `"${name}":${n}`); assert.notEqual(to, t, name); return parseExact(to); };
+  for (const n of odd) {
+    for (const name of ['ReserveAtoms', 'LiqBondAtoms', 'FeeBPS', 'Collateral', 'ExpiresAt']) assert.equal(parseMakers(swap(LIVE.makers, name, n)).length, 0, `${name} ${n}`);
+    for (const name of ['MarketID', 'Side', 'PriceE8', 'SizeAtoms', 'MaxIMRBPS', 'ExpiresAt']) assert.equal(parseQuotes(swap(LIVE.quotes, name, n), 1).length, 3, `${name} ${n}`);
+    for (const name of ['Vout', 'Deadline']) assert.equal(parseLocks(swap(LIVE.locks, name, n)).length, 0, `${name} ${n}`);
+    assert.throws(() => parseQuotes(swap(LIVE.quotes, 'market_id', n), 1), /another market/);
+    // A byte is one too.
+    assert.equal(parseMakers(parseExact(JSON.stringify(LIVE.makers).replace(/"Maker":\[\d+/, `"Maker":[${n}`))).length, 0, n);
+  }
 });
 
 // ---- entries that ran out, and entries given twice ----
@@ -228,7 +247,7 @@ test('a completed signature never leaves the page, however its name is written',
   }
 });
 test('what is no crossing is not sent', async () => {
-  for (const text of ['', '{', 'null', '[]', '{}', '{"terms":1}']) {
+  for (const text of ['', '{', 'null', '[]', '{}', '{"terms":1}', '{"terms":{}}', '{"terms":{"A":{},"B":{}}}']) {
     const { asked, fetchFn } = relay({});
     await assert.rejects(checkCross(text, { endpoints, fetchFn }), undefined, text);
     assert.deepEqual(asked, []);
@@ -236,11 +255,11 @@ test('what is no crossing is not sent', async () => {
 });
 test('a refusal is the relay\'s answer, and only a relay that cannot judge is passed over', async () => {
   const refused = relay({ [CROSS]: [400, LIVE.refused.json] });
-  await assert.rejects(checkCross('{"terms":{}}', { endpoints, fetchFn: refused.fetchFn }), new RegExp(LIVE.refused.json.message));
+  await assert.rejects(checkCross(LIVE.cross.request, { endpoints, fetchFn: refused.fetchFn }), new RegExp(LIVE.refused.json.message));
   assert.equal(refused.asked.length, 1);
   for (const first of [[503, { code: 503, message: 'current relay view unavailable' }], [404, '404 page not found\n'], new Error('down')]) {
     const r = relay({ ['https://one.example' + CROSS]: first, ['https://two.example' + CROSS]: [200, LIVE.cross.answer] });
-    assert.equal((await checkCross('{"terms":{}}', { endpoints, fetchFn: r.fetchFn })).state, 'locked');
+    assert.equal((await checkCross(LIVE.cross.request, { endpoints, fetchFn: r.fetchFn })).state, 'locked');
     assert.equal(r.asked.length, 2);
   }
 });
@@ -282,8 +301,40 @@ test('only the fields of an unsigned crossing are sent', async () => {
     assert.deepEqual(asked.map((a) => a.body), [text]);
   }
 });
+test('a crossing with any field of its terms left out is not sent', async () => {
+  const request = JSON.parse(LIVE.cross.request);
+  // The lists that are null here are given an entry each, for its fields to count too.
+  const pledge = request.terms.A.Vault.Pledge;
+  for (const l of [request.terms.A, request.terms.B]) {
+    l.Vault.Aux = [{ MarketID: 0, Balance: 1, InitialBPS: 1, MaintenanceBPS: 1 }];
+    l.Prev.Aux = [{ Balance: 1, LastPrice: 1 }]; l.Next.Aux = copy(l.Prev.Aux); l.Prev.Positions = copy(l.Next.Positions);
+  }
+  const ask = async (j) => {
+    const { asked, fetchFn } = relay({ [CROSS]: [200, LIVE.cross.answer] });
+    return checkCross(typeof j === 'string' ? j : JSON.stringify(j), { endpoints, fetchFn }).then(() => [asked.length, null], (e) => [asked.length, e.message]);
+  };
+  assert.deepEqual(await ask(request), [1, null]);
+  // Every field of every object below the terms, by its path.
+  const fields = (v, path) => (v === null || typeof v !== 'object' || typeof v[0] === 'number' ? [] : Object.keys(v).flatMap((k) => [...(Array.isArray(v) ? [] : [[...path, k]]), ...fields(v[k], [...path, k])]));
+  const all = fields(request.terms, ['terms']);
+  // By the structs of seqobd: 6 of the terms, and for each leg 5, 8 of the vault, 3 of its domain, 4 of its
+  // collateral, 11 of each state with 2 of its collateral and 4 of each position, 3 of the step with 4 of
+  // each fill, and a pledge in each of the three.
+  const states = 2 * (11 + 2 + 2 * 4);
+  assert.equal(all.length, 6 + 2 * (5 + 8 + 3 + 4 + states + 3 + 2 * 4 + 3 * Object.keys(pledge).length));
+  for (const path of all) {
+    const j = copy(request), key = path.at(-1), holder = path.slice(0, -1);
+    delete holder.reduce((o, k) => o[k], j)[key];
+    const name = holder.findLast((k) => !/^\d+$/.test(k));
+    assert.deepEqual(await ask(j), [0, `The crossing has no ${key} in ${name}.`], path.join('.'));
+  }
+  assert.deepEqual(await ask('{"terms":{}}'), [0, 'The crossing has no MarketID in terms.']);
+  assert.deepEqual(await ask('{"terms":{"A":{},"B":{}}}'), [0, 'The crossing has no Signer in A.']);
+  // A list that is null is there.
+  assert.deepEqual(await ask(LIVE.cross.request), [1, null]);
+});
 test('a crossing goes to sound addresses, past an answer that is none, once when too large, and says it cleanly', async () => {
-  const ask = (table, relays = endpoints.relays) => { const r = relay(table); return { r, done: checkCross('{"terms":{}}', { endpoints: { relays }, fetchFn: r.fetchFn }) }; };
+  const ask = (table, relays = endpoints.relays) => { const r = relay(table); return { r, done: checkCross(LIVE.cross.request, { endpoints: { relays }, fetchFn: r.fetchFn }) }; };
   const one = 'https://one.example' + CROSS, two = 'https://two.example' + CROSS, good = [200, LIVE.cross.answer];
   const bad = ask({ [CROSS]: good }, ['http://plain.example', 'https://user:pass@one.example', 'https://two.example']);
   assert.equal((await bad.done).state, 'locked');

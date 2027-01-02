@@ -17,6 +17,8 @@ const LABELS = {
 const TEMPLATE_NAMES = { [TEMPLATE_ORDER]: 'order', [TEMPLATE_POOL]: 'pool', [TEMPLATE_ROUND_ORDER]: 'round order' };
 // The hex of the largest transaction a block can hold, with room for a line's end.
 const MAX_TX_HEX = 8_000_002;
+// How many of the inputs that claim one output are named.
+const CLAIMS_NAMED = 4;
 const MAGIC_HEX = bytesToHex(new TextEncoder().encode(SEQDEX1_MAGIC));
 
 const row = (key, state, detail, code = null) => Object.freeze({ key, label: LABELS[key], state, code, detail });
@@ -87,11 +89,15 @@ export function disclosuresOf(witnesses) {
   for (const f of found) {
     if (!f.disclosure) continue;
     const { template, vout, pairVout } = f.disclosure;
-    for (const out of template === TEMPLATE_POOL ? [vout, pairVout] : [vout]) claims.set(out, [...(claims.get(out) || []), f]);
+    for (const out of template === TEMPLATE_POOL ? [vout, pairVout] : [vout]) {
+      if (claims.has(out)) claims.get(out).push(f); else claims.set(out, [f]);
+    }
   }
   for (const [out, by] of claims) {
     if (by.length < 2) continue;
-    for (const f of by) f.error ||= new VerificationError('SEQDEX1_DUPLICATE_OUTPUT', `Output ${out} is claimed by inputs ${by.map((x) => x.input).join(' and ')}`);
+    const named = by.slice(0, CLAIMS_NAMED).map((f) => f.input).join(' and '), more = by.length - CLAIMS_NAMED;
+    const error = new VerificationError('SEQDEX1_DUPLICATE_OUTPUT', `Output ${out} is claimed by inputs ${named}${more > 0 ? ` and ${more} more` : ''}`);
+    for (const f of by) f.error ||= error;
   }
   return found;
 }

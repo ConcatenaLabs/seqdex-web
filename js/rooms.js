@@ -57,11 +57,13 @@ function setMode(next) {
   mode = P.isDisconnected() ? null : next || null;
   developerOnly(mode);
 }
+// The mode the wallet answers with, or null where something newer was heard before it did.
 async function readMode() {
   if (P.isDisconnected()) { setMode(null); return mode; }
   const mine = ++heard, next = await P.walletMode();
-  if (mine === heard) setMode(next);
-  return next === mode ? mode : null;
+  if (mine !== heard) return null;
+  setMode(next);
+  return mode;
 }
 function followMode() {
   P.onEvent('modeChanged', (d) => setMode(d && d.mode));

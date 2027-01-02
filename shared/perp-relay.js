@@ -24,11 +24,13 @@ import { displayHex } from './pool-room.js';
 const STRING = '"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"';   // a JSON string, its escapes included
 const NUMBERS = new RegExp(`${STRING}|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?`, 'g');
 // JSON.parse, but a whole number of 16 digits or more comes as a string of them, which `whole` reads to
-// the last one. Not every browser shows a reviver the text of a number, so they are quoted beforehand.
+// the last one. So does a number with a fraction or an exponent, which `whole` refuses: as a number it
+// may have been rounded to a whole one. Not every browser shows a reviver the text of a number, so they
+// are quoted beforehand.
 export function parseExact(text) {
   const plain = JSON.parse(text);        // what is not JSON is refused as it stands
-  if (!/\d{16}/.test(text)) return plain;
-  return JSON.parse(text.replace(NUMBERS, (t) => (/^-?\d{16,}$/.test(t) ? `"${t}"` : t)));
+  if (!/\d(?:\d{15}|[.eE])/.test(text)) return plain;
+  return JSON.parse(text.replace(NUMBERS, (t) => (t[0] !== '"' && /\d{16}|[.eE]/.test(t) ? `"${t}"` : t)));
 }
 export function whole(v, { signed = false, min = null, max = null } = {}) {
   const ok = typeof v === 'string' ? (signed ? /^-?\d{1,40}$/ : /^\d{1,40}$/).test(v) : Number.isSafeInteger(v) && (signed || v >= 0);
@@ -130,7 +132,8 @@ export const fetchLocks = async (opts) => parseLocks(await read('locks', opts));
 
 // What a request for a crossing may hold: the fields of crossRequest in perp_relay.go, by their exact
 // names, but for the completed signature. A pattern is that of a number, a flag or a text; a number here is
-// so many bytes; a list may be null.
+// so many bytes; a list may be null. Every field has to be there, as seqobd writes them all: one left out
+// would be read as zero. Only the adaptor signatures may be missing.
 const INT = /^-?\d+$/, FLAG = /^(?:true|false)$/, TEXT = /^"/;
 const PLEDGE = {
   Registered: FLAG, TokenAsset: 32, RegistrationOutpoint: 36, Satoshis: INT, TxID: 32, Vout: INT, TraderKey: 32, ClearingKey: 32,
@@ -154,7 +157,7 @@ const TOKENS = new RegExp(`${STRING}|[{}[\\]:,]|[^\\s{}[\\]:,"]+`, 'g');
 function checkCrossing(text) {
   try { JSON.parse(text); } catch { throw new Error('This is not JSON.'); }
   const tokens = text.match(TOKENS);
-  let at = 0;
+  let at = 0, missing = null;
   // Each item up to the closing bracket; returns how many there were.
   const items = (close, each) => {
     let n = 0;
@@ -186,11 +189,14 @@ function checkCrossing(text) {
       seen.add(key);
       walk(type[key], key);
     });
-    if (type !== CROSSING) return;
-    if (!seen.has('terms')) throw new Error('The crossing has no terms.');
-    if (seen.has('adaptor_a') !== seen.has('adaptor_b')) throw new Error('A crossing has both adaptor signatures or neither.');
+    for (const key of Object.keys(type)) {
+      if (!seen.has(key) && !key.startsWith('adaptor_')) missing ??= `The crossing has no ${key}${type === CROSSING ? '' : ` in ${name}`}.`;
+    }
+    if (type === CROSSING && seen.has('adaptor_a') !== seen.has('adaptor_b')) throw new Error('A crossing has both adaptor signatures or neither.');
   };
   walk(CROSSING, 'This');
+  // Said last: that something must not be sent matters more than that something is not there.
+  if (missing) throw new Error(missing);
 }
 
 // Asks a relay whether the two sides of a crossing fit, and which digests they sign. It keeps nothing and
