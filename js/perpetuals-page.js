@@ -753,9 +753,11 @@ export function mountPerpetuals(root, life) {
     } catch (e) {
       const m = (e && e.message) || 'The wallet did not answer.';
       const declined = vault ? m === 'the user rejected the request' : /reject|declin|denied/i.test(m);
+      const preApproval = m === 'the approval window was closed' || m === 'approval timed out' || m === 'the request was cancelled'
+        || String(m).startsWith('could not open the approval window:') || m === 'The wallet could not verify the request.';
       const refused = m === NOT_SERVED || m === 'the wallet is locked' || m === 'this site is not connected; call connect first'
         || /Nothing was signed\.?$/.test(m) || ['INVALID_PARAMS', 'SEQDEX_UNAVAILABLE', 'SEQDEX_MISMATCH'].includes(e?.code);
-      const uncertain = vault && (e?.code === 'SEQDEX_FAILED' || (!declined && !refused));
+      const uncertain = vault && !preApproval && (e?.code === 'SEQDEX_FAILED' || (!declined && !refused));
       const failure = uncertain ? 'The wallet could not confirm the outcome. Check your wallet before trying again.'
         : declined ? 'You declined in the wallet. Nothing was changed.' : sentence(m);
       if (mine()) status.say('status err', failure);

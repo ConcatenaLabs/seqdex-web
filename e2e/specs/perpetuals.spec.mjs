@@ -504,6 +504,20 @@ test.describe('a wallet that offers perpetuals', () => {
 
 test.describe('with no prices to read', () => {
   test.use({ wallet: 'perps' });
+  test('a stalled USD refresh clears stale prices, funding and health before the next poll', async ({ page, open }) => {
+    await open(PAGE + '?market=ETH-BTC');
+    await expect(page.locator('#mEquity')).toBeVisible();
+    await page.route('**/v1/perp/markets', () => {});
+    await pricedIn(page, 'USD').click();
+    await expect(page.locator('#sessionBadge')).toHaveText('Session open');
+    await expect(page.locator('#lastPrice')).toHaveText('3,000.00');
+    await expect(page.locator('#statFunding')).toHaveText('0.0025%');
+    await expect(page.locator('#sessionBadge')).toHaveText('Prices unavailable', { timeout: 6000 });
+    await expect(page.locator('#lastPrice')).toHaveText('-');
+    await expect(page.locator('#statFunding')).toHaveText('-');
+    await expect(page.locator('#mEquity')).toHaveCount(0);
+  });
+
   test('the page says so, shows no figure and sends nothing', async ({ page, open }) => {
     await page.route('**/v1/perp/**', (route) => route.fulfill({ json: {} }));
     await open(PAGE + '?market=ETH-USD');
@@ -672,6 +686,11 @@ test.describe('wallet approval', () => {
         new Error('The quote changed. Nothing was signed.'),
         Object.assign(new Error('Terms changed.'), { code: 'SEQDEX_MISMATCH' }),
         Object.assign(new Error('Service unavailable.'), { code: 'SEQDEX_UNAVAILABLE' }),
+        new Error('the approval window was closed'),
+        new Error('approval timed out'),
+        new Error('the request was cancelled'),
+        new Error('could not open the approval window: blocked'),
+        Object.assign(new Error('The wallet could not verify the request.'), { code: 'SEQDEX_FAILED' }),
         Object.assign(new Error('Network rejected the transaction.'), { code: 'SEQDEX_FAILED' }),
       ];
       window.sequentia.request = async (args) => {
@@ -685,6 +704,8 @@ test.describe('wallet approval', () => {
     await page.locator('#pledgeGo').click();
     await expect(page.locator('#fStatus')).toHaveText('The wallet is locked.');
     for (const text of ['The quote changed. Nothing was signed.', 'Terms changed.', 'Service unavailable.',
+      'The approval window was closed.', 'Approval timed out.', 'The request was cancelled.',
+      'Could not open the approval window: blocked.', 'The wallet could not verify the request.',
       'The wallet could not confirm the outcome. Check your wallet before trying again.']) {
       await page.locator('#exitBtn').click();
       await expect(page.locator('#fStatus')).toHaveText(text);

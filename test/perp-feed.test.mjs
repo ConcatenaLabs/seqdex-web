@@ -138,6 +138,18 @@ test('BTC markets, candles and trades use their own prices and keep USD marks se
   assert.deepEqual(paths, ['markets', 'markets?priced_in=BTC', 'market/1/candles?interval=60&limit=2&priced_in=BTC', 'market/1/trades?limit=1&priced_in=BTC']);
 });
 
+test('a reported BTC pair respects a closure or halt on either USD leg', () => {
+  const usd = parseFeeds({ markets: usdMarkets });
+  const btc = parseFeeds({ markets: [{ market_id: 1, mark: '31000000000', session_open: true }] });
+  for (const id of [0, 1]) {
+    const closed = btcFeed(1, { ...usd, [id]: { ...usd[id], sessionOpen: false } }, btc);
+    assert.equal(closed.sessionOpen, false);
+    const halted = btcFeed(1, { ...usd, [id]: { ...usd[id], halted: true } }, btc);
+    assert.equal(halted.halted, true);
+  }
+  assert.deepEqual(btcFeed(1, usd, btc), btc[1]);
+});
+
 test('BTC fallback omits ratios rounded to zero or above the price limit', async (t) => {
   const markets = [{ market_id: 0, mark: '10000000000000000' }, { market_id: 1, mark: '1' }];
   mockFeed(t, () => ({}), markets);

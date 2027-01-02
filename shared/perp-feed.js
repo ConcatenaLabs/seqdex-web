@@ -51,21 +51,22 @@ export const parseTrades = (j) => readEach(j && j.trades, (t) => ({
 })).sort((a, b) => b.ts - a.ts);
 
 const get = (path, options) => relayGetJSON('chain', '/v1/perp/' + path, options);
+// Share one deadline across relays so a stalled read ends before the next poll.
+const feedOptions = () => ({ signal: AbortSignal.timeout(3500) });
 // A USD-only relay may ignore the query. Only an explicit BTC answer has 12-decimal prices.
 async function getBtc(path) {
   try {
-    // Share one deadline across relays so the USD fallback fits within the poll interval.
-    const j = await get(path + (path.includes('?') ? '&' : '?') + 'priced_in=BTC', { signal: AbortSignal.timeout(3500) });
+    const j = await get(path + (path.includes('?') ? '&' : '?') + 'priced_in=BTC', feedOptions());
     return j.priced_in === 'BTC' && j.price_decimals === RATIO_DECIMALS ? j : null;
   } catch { return null; }
 }
-async function getUsd(path) {
-  const j = await get(path);
+async function getUsd(path, options) {
+  const j = await get(path, options);
   if ((j.priced_in ?? 'USD') !== 'USD' || (j.price_decimals ?? 8) !== 8) throw new Error('expected USD prices');
   return j;
 }
 export async function fetchFeeds() {
-  const feeds = parseFeeds(await getUsd('markets'));
+  const feeds = parseFeeds(await getUsd('markets', feedOptions()));
   if (!Object.keys(feeds).length) throw new Error('no market has a price');
   return feeds;
 }
@@ -82,8 +83,12 @@ function ratio(base, btc) {
 // takes the relay's BTC figures, falling back per market when it serves just some of them.
 export function btcFeed(id, usd, btc) {
   if (id === BTC_MARKET) return null;
-  if (btc[id]) return btc[id];
-  const f = usd?.[id], b = usd?.[BTC_MARKET];
+  const pair = btc[id], f = usd?.[id], b = usd?.[BTC_MARKET];
+  if (pair) return {
+    ...pair,
+    sessionOpen: pair.sessionOpen && f?.sessionOpen !== false && b?.sessionOpen !== false,
+    halted: pair.halted || f?.halted === true || b?.halted === true,
+  };
   if (!f || !b) return null;
   const mark = ratio(f.mark, b.mark);
   if (mark == null) return null;
