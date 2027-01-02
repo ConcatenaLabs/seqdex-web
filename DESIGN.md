@@ -399,9 +399,23 @@ header and proof verification:
   a common confirmed height and halting immediately on any peer disagreement
   before an irreversible swap step.
 
-The perpetuals read `/seqob/v1/perp/markets` and `/seqob/v1/perp/market/<id>/` `orderbook`,
-`candles` and `trades` (`shared/perp-feed.js`). No relay serves them yet; until one does, the
-page says that prices are unavailable.
+The perpetuals' book is the relay's live quotes, `/seqob/v1/perp/markets/<id>/quotes`, and the
+assets its live makers settle in (`/seqob/v1/perp/makers`) come first when an account is opened
+(`shared/perp-relay.js`, in the shapes of `seqobd`). A relay that serves no quotes (HTTP 404) is
+read at `/seqob/v1/perp/market/<id>/orderbook`, as a demo serves it; an empty or failed live book
+is never replaced by that one. Prices, candles and trades are `/seqob/v1/perp/markets` and
+`/seqob/v1/perp/market/<id>/` `candles` and `trades` (`shared/perp-feed.js`). `seqobd` does not serve
+these yet; until it does, the page shows the live book, says that prices are unavailable and sends
+no order. No mark is made up from the quotes.
+
+In developer mode `rooms.html` adds two panels of diagnostics below the rooms
+(`js/diagnostics-panel.js`). One checks a funding transaction and its `SEQDEX1` disclosure in the
+browser (`shared/seqdex1-diagnostics.js`, on `shared/light-verify.js`), a row per check; a check that
+did not run, such as the finality certificate, says so and is never counted as passed. The other
+lists the relay's makers, quotes and Bitcoin locks (`/seqob/v1/locks`), and asks it whether the two
+sides of a crossing fit (`/seqob/v1/perp/cross`). That is the site's one POST to a relay: it is
+answered from the request alone, keeps nothing and settles nothing, and a request with a completed
+signature in it is not sent.
 
 `/seqob-chan` is reserved in `shared/book.js` for the planned P2P channel-offer
 book and is not deployed. Trades and orders never POST directly to a relay from

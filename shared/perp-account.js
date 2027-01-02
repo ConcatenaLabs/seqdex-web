@@ -22,9 +22,14 @@ export function marginAction({ kind, data }, { canOpen = false, canSplice = fals
 }
 
 // The assets an account's margin can move in. Bridged USDC settles an account in USDC, and a
-// wallet may name either; an account keeps its decimals. One not opened yet takes any of them.
-export function marginAssets(assets, data) {
-  if (!data || isEmptyAccount(data)) return assets;
+// wallet may name either; an account keeps its decimals. One not opened yet takes any of them, those
+// that the relay's live `makers` (shared/perp-relay.js) open accounts in first. The wallet finds the
+// maker, so an asset none of them names is still offered, and with no makers read the order is as it was.
+export function marginAssets(assets, data, makers = null) {
+  if (!data || isEmptyAccount(data)) {
+    const taken = new Set((makers || []).map((m) => m.settleAsset));
+    return [...assets.filter((a) => taken.has(a.id)), ...assets.filter((a) => !taken.has(a.id))];
+  }
   const family = (ticker) => ticker.replace(/\.e$/, '');
   return assets.filter((a) => family(a.ticker) === family(data.settleTicker) && 10n ** BigInt(8 - a.precision) === data.settleScale);
 }

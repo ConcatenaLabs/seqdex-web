@@ -1,31 +1,21 @@
 // What the perpetuals read: the relay's prices, books, candles and trades, and the account a
 // wallet keeps. Every amount and price arrives as a whole number in a string and is read as a
 // BigInt (units in shared/perp-math.js). What does not read as one is never guessed at: a market,
-// a level, a candle or a trade is left out, and a crossed book or an account is refused whole.
+// a level, a candle or a trade is left out, and a crossed order book or an account is refused whole.
+// Quotes are several makers' own, so a book of them may be crossed (bookOfQuotes, perp-relay.js).
 //
 //   GET /seqob/v1/perp/markets                       { markets: [{ market_id, mark, twap60, funding, funding_rate_e8,
 //                                                      open_24h, high_24h, low_24h, volume_usd_24h, session_open, halted }] }
-//   GET /seqob/v1/perp/market/<id>/orderbook         { bids: [{ price, size }], asks: [...] }
+//   GET /seqob/v1/perp/markets/<id>/quotes           each maker's signed quotes (shared/perp-relay.js), the live book
+//   GET /seqob/v1/perp/market/<id>/orderbook         { bids: [{ price, size }], asks: [...] }, from a relay without quotes
 //   GET /seqob/v1/perp/market/<id>/candles?interval=<s>&limit=<n>   { candles: [{ t, o, h, l, c, v }] }
 //   GET /seqob/v1/perp/market/<id>/trades?limit=<n>  { trades: [{ price, size, side, ts }] }
 import { relayGetJSON } from './book.js';
 import { marketById } from './perp-catalog.js';
 import { MAX, BPS } from './perp-math.js';
+import { whole, priceOf, sizeOf, readEach, fetchQuotes, bookOfQuotes, notServed } from './perp-relay.js';
 
-function whole(v, { signed = false, min = null, max = null } = {}) {
-  const ok = typeof v === 'string' ? (signed ? /^-?\d{1,40}$/ : /^\d{1,40}$/).test(v) : Number.isSafeInteger(v) && (signed || v >= 0);
-  if (!ok) throw new Error('not a whole number');
-  const n = BigInt(v);
-  if (min != null && n < min) throw new Error('number too small');
-  if (max != null && (n > max || n < -max)) throw new Error('number too large');
-  return n;
-}
-const priceOf = (v) => whole(v, { min: 1n, max: MAX });
-const sizeOf = (v) => whole(v, { min: 1n, max: MAX });
 const sideOf = (v) => { if (v !== 'buy' && v !== 'sell') throw new Error('not a side'); return v; };
-const list = (v) => (Array.isArray(v) ? v : []);
-// Each entry that reads; the others are left out.
-const readEach = (items, read) => list(items).flatMap((x) => { try { return [read(x)]; } catch { return []; } });
 
 export function parseFeeds(j) {
   const feeds = {};
@@ -64,7 +54,17 @@ export async function fetchFeeds() {
   if (!Object.keys(feeds).length) throw new Error('no market has a price');
   return feeds;
 }
-export const fetchBook = async (id) => parseBook(await get(`market/${id}/orderbook`));
+// The live quotes, or the order book of a relay that serves no quotes, such as a demo's. That one is
+// read only when every relay asked has none: an empty book is an answer, and so is a view a relay calls
+// out of date, whatever the next relay lacks.
+export async function fetchBook(id) {
+  let quotes;
+  try { quotes = await fetchQuotes(id); } catch (e) {
+    if (!notServed(e)) throw e;
+    return parseBook(await get(`market/${id}/orderbook`));
+  }
+  return bookOfQuotes(quotes);
+}
 export const fetchCandles = async (id, interval, limit) => parseCandles(await get(`market/${id}/candles?interval=${interval}&limit=${limit}`));
 export const fetchTrades = async (id, limit = 60) => parseTrades(await get(`market/${id}/trades?limit=${limit}`));
 

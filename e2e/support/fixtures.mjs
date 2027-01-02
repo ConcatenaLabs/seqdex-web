@@ -234,6 +234,25 @@ export function perpBook(id) {
   });
   return { bids: side(-1), asks: side(1) };
 }
+// What the live relay serves, in its own shapes: keys and ids as lists of bytes, amounts as bare numbers.
+// Its quotes are the levels above, one quote each. A maker also quotes in BTC, which is in no USD book.
+const bytes = (byte, n = 32) => Array(n).fill(byte);
+const SIGNATURE = bytes(5, 64);
+export const perpMakers = [{
+  Maker: bytes(0x6d), SettleAsset: bytes(0xbb), ReserveAtoms: 250000000000, Collateral: 9, LiqBondAtoms: 100000000,
+  FeeBPS: 2, ExpiresAt: NOW + 60, SeqNo: 1, Signature: SIGNATURE,
+}];
+export function perpQuotes(id, { bids, asks } = perpBook(id)) {
+  const quote = (Side, k, { price, size }, PricedInBTC = false) => ({
+    Maker: bytes(0x6d), MarketID: id, PricedInBTC, Side, PriceE8: Number(price), SizeAtoms: Number(size), MaxIMRBPS: 500,
+    StateSeqHint: 1, SessionOpen: !(id >= 8 && id <= 17), ExpiresAt: NOW + 30, QuoteID: [Side, k, ...bytes(7, 30)], Signature: SIGNATURE,
+  });
+  return [...bids.map((l, k) => quote(1, k, l)), ...asks.map((l, k) => quote(2, k, l)), ...(id ? [quote(1, 99, { price: 7, size: 1 }, true)] : [])];
+}
+export const perpLocks = [{
+  Bitcoin: { TxID: [...bytes(0x1c, 31), 0x2d], Vout: 1 }, LockScript: [0x51, 0x20, ...bytes(0x3e)], Deadline: 143500, Maker: bytes(0x6d), Signature: 'BQU=',
+}];
+export const perpCross = { digest_a: hex('a1'), digest_b: hex('b2'), state: 'locked' };
 export function perpCandles(id, interval, limit) {
   const wave = candles({ last: PERPS[id][0] }, interval, limit);
   // BTC moves on its own, so a price in BTC is not the price in dollars drawn to another scale.

@@ -631,3 +631,18 @@ test('stale in-flight loadMeta response resolving after network switch is discar
     globalThis.localStorage = prevStorage;
   }
 });
+
+test('JSON failover: a 404 is the answer only when every endpoint asked gave one', async () => {
+  const list = ['https://a.example', 'https://b.example', 'https://c.example'];
+  const ask = (...answers) => fetchJsonFromEndpoints(list.slice(0, answers.length), '/x', {}, async (url) => {
+    const a = answers[list.indexOf(new URL(url).origin)];
+    if (a instanceof Error) throw a;
+    return new Response(a === 200 ? '<html>' : '{}', { status: a, headers: { 'content-type': a === 200 ? 'text/html' : 'application/json' } });
+  }).then(() => assert.fail('accepted'), (e) => e.status);
+  assert.equal(await ask(404, 404, 404), 404);
+  for (const other of [503, 429, 200, new Error('timeout')]) {
+    for (const answers of [[other, 404, 404], [404, other, 404], [404, 404, other]]) assert.notEqual(await ask(...answers), 404, String(answers));
+  }
+  // An address that is not one was not asked.
+  await assert.rejects(fetchJsonFromEndpoints(['http://plain.example', list[0]], '/x', {}, async () => new Response('', { status: 404 })), { status: 404 });
+});

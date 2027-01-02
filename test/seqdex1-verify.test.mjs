@@ -14,9 +14,9 @@ import {
   FINALITY_BLS_DST, QUORUM_CONSENSUS, QUORUM_TWO_THIRDS, TEMPLATE_ORDER, TEMPLATE_POOL, TEMPLATE_ROUND_ORDER,
   buildDisclosureTapscript, canonicalCmr, checkAnchorDepth, comparePrice, decodeTapData, deriveCovenantOutput,
   encodeDisclosurePayload, finalityDigest, finalityQuorum, parseAnchor, parseDisclosurePayload,
-  parseDisclosureTapscript, parseDisclosureWitness, parseSequentiaHeaderPreimage, readStrippedTransaction,
+  parseDisclosureTapscript, parseDisclosureWitness, parseSequentiaHeaderPreimage, readDisclosure, readStrippedTransaction, readTransaction,
   sortFundedOffers, sortUnfundedOffers, tapDataLength, taprootOutputKey, validateDisclosure, validateTapData,
-  verifyBitcoinChainToTip, verifyBitcoinPeers, verifyFinality, verifyMakerPayout, verifyMerkleBranch,
+  verifyBitcoinChainToTip, verifyBitcoinPeers, verifyFinality, verifyFundingOutput, verifyMakerPayout, verifyMerkleBranch,
   verifyOrderOffer, verifySequentiaPeers, verifySwapSnapshot, walkOrderBook,
 } from '../shared/seqdex1-verify.js';
 
@@ -949,6 +949,59 @@ test('funding transaction: reads issuances with a 1-byte denomination and refuse
   refuses('witness flag', 'TX_MALFORMED', () => readStrippedTransaction(changed(good, 4, 1)));
   refuses('trailing byte', 'TX_MALFORMED', () => readStrippedTransaction(cat(good, 0)));
   for (let n = 0; n < good.length; n++) refuses(`prefix of ${n}`, 'TX_MALFORMED', () => readStrippedTransaction(good.slice(0, n)));
+});
+
+test('whole transaction: a witness flag needs a witness, in any of its places', () => {
+  const head = cat(1, fill(9), le4(0), 0, le4(MAX_U32), 1, 1, fill(4), 1, be8(777), 0, 0, le4(0));
+  // For the input its two issuance proofs, its stack and its peg-in stack; for the output two proofs.
+  const whole = (...witness) => cat(le4(2), 1, head, ...witness);
+  refuses('no witness', 'TX_MALFORMED', () => readTransaction(whole(0, 0, 0, 0, 0, 0)));
+  const txid = bytesToHex(readTransaction(cat(le4(2), 0, head)).txid);
+  for (let i = 0; i < 6; i++) {
+    const held = i === 2 || i === 3 ? [1, 0] : [1, 7];   // a stack of one empty item, or a proof of one byte
+    const t = readTransaction(whole(...Array.from({ length: 6 }, (_, k) => (k === i ? held : 0)).flat()));
+    assert.deepEqual([bytesToHex(t.txid), t.witnesses[0].length], [txid, i === 2 ? 1 : 0], `place ${i}`);
+  }
+});
+
+test('a disclosure is held to its form and its terms wherever it is used', () => {
+  const ALL = [TEMPLATE_ORDER, TEMPLATE_POOL, TEMPLATE_ROUND_ORDER];
+  const coins = (d) => {
+    const script = deriveCovenantOutput(canonicalCmr(d.template), d.tapData).scriptPubKey;
+    const coin = (asset) => ({ asset, value: 500000n, hasNonce: false, script });
+    return [coin(fill(9)), coin(d.tapData.slice(0, 32)), coin(d.tapData.slice(32, 64))];
+  };
+  for (const id of ALL) {
+    const good = disclosure(id), put = (at, v) => { const t = Uint8Array.from(good.tapData); t.set(typeof v === 'bigint' ? be8(v) : v, at); return { ...good, tapData: t }; };
+    verifyFundingOutput({ terms: good }, coins(good));
+    // Hex reads as bytes do, as everywhere else.
+    verifyFundingOutput({ terms: plain(good) }, coins(good));
+    assert.deepEqual(readDisclosure(plain(good)).terms, decodeTapData(id, good.tapData));
+    const pool = id === TEMPLATE_POOL, [num, den, lot] = pool ? [80, 88, 96] : [64, 72, 80];
+    const bad = [
+      ['no object', null, 'SEQDEX1_INPUT'], ['vout', { ...good, vout: -1 }, 'SEQDEX1_INPUT'], ['short TapData', { ...good, tapData: good.tapData.slice(1) }, 'SEQDEX1_TAPDATA_LENGTH'],
+      ['template', { ...good, template: 9 }, 'SEQDEX1_TEMPLATE'],
+      ['one asset', put(32, good.tapData.slice(0, 32)), 'SEQDEX1_TERMS'], ['no rate', put(num, 0n), 'SEQDEX1_TERMS'], ['a rate over nothing', put(den, 0n), 'SEQDEX1_TERMS'],
+      ['no minimum lot', put(lot, 0n), 'SEQDEX1_TERMS'],
+      ...(pool ? [
+        ['a bid over nothing', put(72, 0n), 'SEQDEX1_TERMS'], ['one output twice', { ...good, pairVout: 1 }, 'SEQDEX1_PAIR_VOUT'], ['no second output', { ...good, pairVout: 255 }, 'SEQDEX1_PAIR_VOUT'],
+        ['a payout script', { ...good, makerPayoutSpk: P2WPKH }, 'SEQDEX1_PAYOUT_PRESENCE'],
+      ] : [['a second output', { ...good, pairVout: 2 }, 'SEQDEX1_PAIR_VOUT'], ['no payout script', { ...good, makerPayoutSpk: null }, 'SEQDEX1_PAYOUT_PRESENCE']]),
+    ];
+    for (const [name, terms, code] of bad) {
+      refuses(`${id} ${name}`, code, () => readDisclosure(terms));
+      // Its outputs are those of these very terms: nothing else is wrong.
+      refuses(`${id} ${name}, funded`, code, () => verifyFundingOutput({ terms }, coins(code === 'SEQDEX1_TERMS' || code === 'SEQDEX1_PAIR_VOUT' ? terms : good)));
+    }
+    // A minimum lot that owes no fee at the minimum rate, 5 bps or the relay's own.
+    const small = put(lot, pool ? 1999n : 1332n);
+    refuses(`${id} minimum lot`, 'SEQDEX1_MIN_LOT', () => verifyFundingOutput({ terms: small }, coins(small)));
+    verifyFundingOutput({ terms: small, minFeeBps: 10 }, coins(small));
+    refuses(`${id} a lower minimum fee`, 'SEQDEX1_MIN_LOT', () => verifyFundingOutput({ terms: good, minFeeBps: 1 }, coins(good)));
+    for (const outputs of [null, {}, 'ab']) refuses(`${id} outputs`, 'SEQDEX1_INPUT', () => verifyFundingOutput({ terms: good }, outputs));
+    refuses(`${id} no outputs`, 'TX_FUNDING', () => verifyFundingOutput({ terms: good }, []));
+    refuses(`${id} empty outputs`, 'SEQDEX1_FUNDING_OUTPUT', () => verifyFundingOutput({ terms: good }, [null, null, null]));
+  }
 });
 
 // ---- The six-step pipeline ----

@@ -81,7 +81,10 @@ export function btcRatio(basePrice, btcPrice, one = E8, round = roundHalfAway) {
   return round(price(basePrice) * int(one, 'ratio scale'), price(btcPrice));
 }
 
-function checkBook(book) {
+// Whether the best bid is above the best ask. The levels of such a book are still each good by
+// themselves; what it has no answer to is at which price the next order trades.
+export const isCrossed = ({ bids, asks }) => bids.length > 0 && asks.length > 0 && bids[0].price > asks[0].price;
+function checkBook(book, allowCrossed = false) {
   for (const [levels, up] of [[book.bids, false], [book.asks, true]]) {
     levels.forEach((l, i) => {
       price(l.price);
@@ -89,15 +92,16 @@ function checkBook(book) {
       if (i && (up ? l.price < levels[i - 1].price : l.price > levels[i - 1].price)) throw new Error('the book is not sorted');
     });
   }
-  if (book.bids.length && book.asks.length && book.bids[0].price > book.asks[0].price) throw new Error('the book is crossed');
+  if (!allowCrossed && isCrossed(book)) throw new Error('the book is crossed');
 }
 // The book of a market against BTC, out of the two books in USD: its asks are the market's asks
 // against the bids of BTC, its bids the market's bids against the asks of BTC, matched by the
 // USD each level is worth. That worth stays exact from level to level (`depth`, in
 // 1/10^16 USD); only the quote is rounded, never in the trader's favour: a bid down, an ask up.
-export function impliedBtcBook(id, base, btc, { one = E8 } = {}) {
+// A crossed book gives none, except to be shown (`allowCrossed`): each side comes from one side of each.
+export function impliedBtcBook(id, base, btc, { one = E8, allowCrossed = false } = {}) {
   const unit = scaleOf(cross(id));
-  checkBook(base); checkBook(btc);
+  checkBook(base, allowCrossed); checkBook(btc, allowCrossed);
   const match = (a, b, round) => {
     const out = [];
     let i = 0, j = 0, left = 0n, right = 0n;
@@ -317,10 +321,12 @@ function takeWorth(levels, worth) {
 // A quote for an order: { fills, basePrice, btcPrice, ratio, filled, notional, short }, or null when
 // there is nothing to price it with. `limit` is null for a market order, otherwise a price in
 // USD, or in BTC (`RATIO_ONE` parts) for a pair against BTC. `cap`, in the same unit, is the worst
-// price a market order takes: what the book holds past it is not filled, nor counted.
+// price a market order takes: what the book holds past it is not filled, nor counted. Nothing is priced
+// from a crossed book: only a limit order in USD, which takes no price from one, goes without this check.
 export function quoteOrder({ marketId, pricedIn, side, size: qty, limit = null, cap = null, books }) {
   const m = market(marketId), buy = side === 'buy', inBtc = pricedIn === 'BTC';
   if (size(qty) < 0n) throw new RangeError('size outside its domain');
+  if ((limit == null || inBtc) && (isCrossed(books.base) || (inBtc && isCrossed(books.btc)))) throw new Error('the book is crossed');
   const baseLevels = buy ? books.base.asks : books.base.bids;
   const btcLevels = inBtc ? (buy ? books.btc.bids : books.btc.asks) : [];
   if (inBtc && !btcLevels.length) return null;

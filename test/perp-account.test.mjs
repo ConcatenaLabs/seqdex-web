@@ -120,3 +120,15 @@ test('a fee credit is read whole or not at all', () => {
   for (const j of [null, {}, { ...good, asset: ['BTC'] }, { ...good, asset: id('ab') }, { ...good, creditAsset: undefined },
     { ...good, creditAsset: 'bad' }, { ...good, availableAtoms: '-1' }, { ...good, availableAtoms: 12 }, { ...good, lockedAtoms: '1.5' }, { ...good, lockedAtoms: undefined }]) assert.throws(() => parseFeeCredit(j, 'BTC'));
 });
+
+test('a new account is offered the assets of live makers first, and every other still', () => {
+  const of = (byte, ticker) => ({ id: id(byte), ticker, precision: 6, domain: 'issuer.example' });
+  const assets = [of('01', 'USDC'), of('02', 'USDT'), of('03', 'USDC.e')], ids = (list) => list.map((a) => a.id.slice(0, 2));
+  const empty = parseAccount(answer()), active = parseAccount(answer(settle('5')));
+  for (const data of [null, empty]) {
+    assert.deepEqual(ids(marginAssets(assets, data, [{ settleAsset: id('03') }, { settleAsset: id('03') }])), ['03', '01', '02']);
+    for (const makers of [null, undefined, [], [{ settleAsset: id('09') }]]) assert.deepEqual(ids(marginAssets(assets, data, makers)), ['01', '02', '03']);
+  }
+  // An account that is open keeps to what it settles in.
+  assert.deepEqual(ids(marginAssets(assets, active, [{ settleAsset: id('02') }])), ['01', '03']);
+});

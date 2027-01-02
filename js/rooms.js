@@ -3,6 +3,7 @@ import { currentNetwork } from '../shared/meta.js';
 import { markets, pureLnMarkets } from '../shared/book.js';
 import { onEndpointsChange } from '../shared/endpoints.js';
 import * as P from '../shared/provider.js';
+import { diagnosticsPanel } from './diagnostics-panel.js';
 
 const acc = await initChrome('rooms.html');
 footer();
@@ -46,10 +47,31 @@ function poolTile(mode) {
   a.appendChild(el('p', null, 'The makers\u2019 pools of the on-chain book, each side at what its coin holds above its reserve, and every clearing round at its one price. Shown because your wallet is in developer mode.'));
   document.querySelector('.tiles').appendChild(a);
 }
-P.onProvider(() => {
-  P.walletMode().then((m) => { leafTile(m); poolTile(m); }).catch(() => {});
-  P.onEvent('modeChanged', (d) => { leafTile(d && d.mode); poolTile(d && d.mode); });
-});
+// What is drawn only in developer mode: the two tiles, and the diagnostics below them.
+function developerOnly(mode) { leafTile(mode); poolTile(mode); diagnosticsPanel(mode, document.querySelector('.tiles'), readMode); }
+// The mode last heard of. What is heard later stands: an answer that comes after a newer event, another
+// wallet or a disconnect is dropped. A site that was disconnected is in no mode.
+let mode = null, heard = 0;
+function setMode(next) {
+  heard++;
+  mode = P.isDisconnected() ? null : next || null;
+  developerOnly(mode);
+}
+// The mode the wallet answers with, or null where something newer was heard before it did.
+async function readMode() {
+  if (P.isDisconnected()) { setMode(null); return mode; }
+  const mine = ++heard, next = await P.walletMode();
+  if (mine !== heard) return null;
+  setMode(next);
+  return mode;
+}
+function followMode() {
+  P.onEvent('modeChanged', (d) => setMode(d && d.mode));
+  readMode();
+}
+P.onProvider(followMode);
+P.onChoose(() => { setMode(null); P.onProvider(followMode); });
+P.onAccountChange(() => readMode());
 
 // A tile's live line is built from nodes, never from markup: the numbers come
 // from the relay and the wallet, and nothing fetched is ever concatenated
