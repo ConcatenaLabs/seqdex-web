@@ -74,6 +74,16 @@ test('the wallet\'s balance is known or null, never guessed', () => {
   for (const s of [{ account: null, held: { x: '9' } }, { account, held: {} }, { account, held: { x: '9' }, balancesError: 'locked' }, { account, held: { x: '1.5' } }]) assert.equal(walletAtoms(s, 'x'), null);
 });
 
+test('a pledge uses Bitcoin on the chain even when spendable has no BTC entry', () => {
+  const state = { account: { address: 'a' }, btc: '50000000', held: { BTC: '50000000' }, spendable: {} };
+  const have = walletAtoms(state, 'BTC');
+  assert.equal(have, 50000000n);
+  assert.deepEqual(planPledge({ text: '0.5', have, data: {}, canPledge: true }).params, { sats: '50000000' });
+  assert.equal(walletAtoms({ ...state, btc: '0', spendable: { BTC: '50000000' } }, 'BTC'), 0n);
+  assert.equal(walletAtoms({ ...state, btc: null }, 'BTC'), have);
+  assert.equal(walletAtoms({ ...state, btc: null, held: { x: '1' } }, 'BTC'), null);
+});
+
 test('openPerpAccount is asked for with its two fields, in whole atoms', () => {
   const plan = (text, more) => planMargin({ action: 'open', asset, text, ...more });
   const p = plan(' 01000.50 ');

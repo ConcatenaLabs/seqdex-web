@@ -219,7 +219,7 @@ export function mountPerpetuals(root, life) {
     return { unserved: NOT_SERVED, unread: 'Your account could not be read from the wallet.', unopened: 'You have no perpetuals account yet.' }[acct.kind] || null;
   };
   const pairFeed = () => inBtc() ? btcFeeds[cur.market.id] : null;
-  const sessionOpen = (f) => f.sessionOpen && pairFeed()?.sessionOpen !== false;
+  const sessionOpen = (f) => f.sessionOpen && (!inBtc() || (feeds[BTC_MARKET]?.sessionOpen !== false && pairFeed()?.sessionOpen !== false));
   const btcMark = () => (feeds && feeds[BTC_MARKET] ? feeds[BTC_MARKET].mark : null);
 
   // ---- figures ----
@@ -353,9 +353,9 @@ export function mountPerpetuals(root, life) {
     $('statFunding').textContent = rate == null ? NONE : percent(rate, 6, 4);
     document.title = (g.mark ? g.price + ' ' : '') + label(cur.market) + ' perpetual · SeqDEX';
     const s = $('sessionBadge');
-    const [cls, text, title] = !g.mark || (feedError && !pairFeed()) ? ['wait', feedError ? 'Prices unavailable' : 'Waiting for prices', '']
-      : g.halted ? ['unv', 'Market halted', 'Positions can only be reduced until it trades again.']
-        : !g.closed ? ['ver', 'Session open', cur.market.regime === 0 ? 'Trades around the clock.' : 'The reference market is open.']
+    const [cls, text, title] = feedError || !g.mark || !f || (inBtc() && !b) ? ['wait', feedError ? 'Prices unavailable' : 'Waiting for prices', '']
+      : g.halted || f.halted || (inBtc() && b.halted) ? ['unv', 'Market halted', 'Positions can only be reduced until it trades again.']
+        : sessionOpen(f) ? ['ver', 'Session open', cur.market.regime === 0 ? 'Trades around the clock.' : 'The reference market is open.']
           : ['unv', 'Market closed (collar)', `Until it opens, orders are taken within ${formatFixed(BigInt(cur.market.closedCollarBps), 2, 0)}% of the last price, at half the leverage.`];
     s.className = 't-badge pp-session ' + cls; s.textContent = text; s.title = title;
   }
@@ -422,14 +422,21 @@ export function mountPerpetuals(root, life) {
     books = null; bookError = false; candles = []; trades = [];
     paintChart(); paintTrades();
   }
-  async function refreshFeeds() {
+  function refreshFeeds() {
     const mine = ++feedReads;
-    const [next, pairs] = await Promise.all([fetchFeeds().catch(() => null), inBtc() ? fetchBtcFeeds() : {}]);
-    if (!life.alive || mine !== feedReads) return;
-    btcFeeds = pairs;
-    feedError = !next;
-    if (next) feeds = next;
-    paintAll();
+    const live = () => life.alive && mine === feedReads;
+    fetchFeeds().catch(() => null).then((next) => {
+      if (!live()) return;
+      feeds = next;
+      feedError = !next;
+      paintAll();
+      if (syncDialog) syncDialog();
+    });
+    if (inBtc()) fetchBtcFeeds().then((pairs) => {
+      if (!live()) return;
+      btcFeeds = pairs;
+      paintAll();
+    });
   }
   async function refreshMarket() {
     const mine = ++reads, { market, pricedIn } = cur, cross = pricedIn === 'BTC';
@@ -745,8 +752,13 @@ export function mountPerpetuals(root, life) {
       return r || {};
     } catch (e) {
       const m = (e && e.message) || 'The wallet did not answer.';
-      const failure = vault ? 'The wallet could not confirm the outcome. Check your wallet before trying again.' : sentence(m);
-      if (mine()) status.say('status err', /reject|declin|denied/i.test(m) ? 'You declined in the wallet. Nothing was changed.' : failure);
+      const declined = vault ? m === 'the user rejected the request' : /reject|declin|denied/i.test(m);
+      const refused = m === NOT_SERVED || m === 'the wallet is locked' || m === 'this site is not connected; call connect first'
+        || /Nothing was signed\.?$/.test(m) || ['INVALID_PARAMS', 'SEQDEX_UNAVAILABLE', 'SEQDEX_MISMATCH'].includes(e?.code);
+      const uncertain = vault && (e?.code === 'SEQDEX_FAILED' || (!declined && !refused));
+      const failure = uncertain ? 'The wallet could not confirm the outcome. Check your wallet before trying again.'
+        : declined ? 'You declined in the wallet. Nothing was changed.' : sentence(m);
+      if (mine()) status.say('status err', failure);
       return null;
     } finally {
       busy = false;
@@ -766,12 +778,14 @@ export function mountPerpetuals(root, life) {
   // The wallet asks for approval. Keep the wait and payout terms visible while it does.
   async function exit() {
     if (busy || closeDialog || !ready() || !acct.exit) return;
+    const key = accountKey();
     const dismiss = button('t-btn', 'Close', 'exitClose', () => close());
     const close = showDialog('exitModal', 'Exit to wallet', [
       el('p', 'cm-sub', 'Review the exit in your wallet. You can approve or decline it there.'),
       el('p', 't-small', 'The wait starts at 120 Sequentia blocks and can restart. It may take longer to receive your funds. The amount depends on prices when your positions close.'),
       div('cm-actions', null, dismiss),
     ], dismiss);
+    syncDialog = () => { if (key !== accountKey()) close(); };
     const r = await ask(acct.exit.method, undefined, () => 'Exit started. Your wallet shows when your funds are back.');
     if (closeDialog === close) close();
     if (r && life.alive) refresh();

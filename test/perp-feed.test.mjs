@@ -105,7 +105,7 @@ const usdMarkets = [
   { market_id: 2, mark: '10000000000', session_open: false },
 ];
 
-function mockFeed(t, answer) {
+function mockFeed(t, answer, markets = usdMarkets) {
   const paths = [];
   t.mock.method(globalThis, 'fetch', async (url) => {
     const { pathname, search, searchParams } = new URL(url);
@@ -115,8 +115,8 @@ function mockFeed(t, answer) {
       const result = answer(path);
       return typeof result === 'number' ? new Response(null, { status: result }) : Response.json(result);
     }
-    if (path === 'markets') return Response.json({ markets: usdMarkets });
-    const price = usdMarkets[Number(path.split('/')[1])].mark;
+    if (path === 'markets') return Response.json({ markets });
+    const price = markets[Number(path.split('/')[1])].mark;
     return Response.json({ candles: [candle(price)], trades: [trade(price)] });
   });
   return paths;
@@ -136,6 +136,18 @@ test('BTC markets, candles and trades use their own prices and keep USD marks se
   assert.equal((await fetchCandles(1, 60, 2, 'BTC'))[0].c, 32000000000n);
   assert.equal((await fetchTrades(1, 1, 'BTC'))[0].price, 33000000000n);
   assert.deepEqual(paths, ['markets', 'markets?priced_in=BTC', 'market/1/candles?interval=60&limit=2&priced_in=BTC', 'market/1/trades?limit=1&priced_in=BTC']);
+});
+
+test('BTC fallback omits ratios rounded to zero or above the price limit', async (t) => {
+  const markets = [{ market_id: 0, mark: '10000000000000000' }, { market_id: 1, mark: '1' }];
+  mockFeed(t, () => ({}), markets);
+  for (const [base, btc] of [['1', '10000000000000000'], ['10000000000000000', '1']]) {
+    markets[0].mark = btc;
+    markets[1].mark = base;
+    assert.equal(btcFeed(1, await fetchFeeds(), {}), null);
+    assert.deepEqual(await fetchCandles(1, 60, 2, 'BTC'), []);
+    assert.equal((await fetchTrades(1, 1, 'BTC'))[0].price, null);
+  }
 });
 
 for (const reply of [400, 404, 503, 'empty', 'ignored', 'USD', 'wrong scale']) {

@@ -62,8 +62,13 @@ export function marginAssets(assets, data, makers = null) {
 
 // The atoms of `asset` the wallet can pay with, or null while its balances are not known.
 // An explicit empty `spendable` object means a read snapshot with nothing spendable (0n).
-export function walletAtoms({ account, balancesError, spendable, held }, asset) {
+export function walletAtoms({ account, balancesError, btc, spendable, held }, asset) {
   if (!account || balancesError) return null;
+  // Pledges lock coins on Bitcoin. spendable.BTC only counts the wallet's Bitcoin ark.
+  if (asset === 'BTC') {
+    const sats = btc ?? held?.BTC;
+    return typeof sats === 'string' && /^\d+$/.test(sats) ? BigInt(sats) : null;
+  }
   if (spendable && typeof spendable === 'object' && !Array.isArray(spendable)) {
     try { return BigInt(spendable[asset] ?? 0); } catch { return null; }
   }

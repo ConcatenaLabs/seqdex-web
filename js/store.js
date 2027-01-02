@@ -9,6 +9,7 @@ const POLL_MS = 10_000;
 export const state = {
   account: null,       // the connected account, or null
   held: {},            // asset id or 'BTC' -> atoms (the wallet's one figure)
+  btc: null,           // satoshis on Bitcoin, separate from the combined balance
   spendable: null,     // asset id or 'BTC' -> atoms a trade can pay from now, when the wallet says
   arriving: {},        // asset id or 'BTC' -> atoms received and not yet spendable
   balancesError: null,
@@ -32,6 +33,7 @@ function clearAccountData(target, acc = null) {
   Object.assign(target, {
     account: acc,
     held: {},
+    btc: null,
     spendable: null,
     arriving: {},
     balancesError: null,
@@ -67,6 +69,7 @@ export async function readInto(target, provider = P) {
     return;
   }
   if (b.v) {
+    target.btc = b.v.btc ?? null;
     target.held = spendableOf(b.v); target.arriving = b.v.arriving || {}; target.balancesError = null;
     target.spendable = b.v.spendable && typeof b.v.spendable === 'object' ? { ...b.v.spendable } : null;
   }

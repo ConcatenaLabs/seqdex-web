@@ -43,10 +43,11 @@ export const MOUNTS = Object.freeze({
 export async function relayGetJSON(mount, subPath, {
   endpoints = resolveEndpoints(),
   fetchFn = globalThis.fetch,
+  signal,
   parse,
 } = {}) {
   const bases = mountUrls(mount, endpoints);
-  return await fetchJsonFromEndpoints(bases, subPath, { cache: 'no-store' }, fetchFn, { parse });
+  return await fetchJsonFromEndpoints(bases, subPath, { cache: 'no-store', signal }, fetchFn, { parse });
 }
 
 export async function markets(mount, opts) {
