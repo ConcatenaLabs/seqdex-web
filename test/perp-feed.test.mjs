@@ -2,7 +2,7 @@
 // left out, and an account is refused whole.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFeeds, parseBook, parseCandles, parseTrades, parseAccount } from '../shared/perp-feed.js';
+import { parseFeeds, parseBook, parseCandles, parseTrades, parseAccount, fetchFeeds, fetchBtcFeeds, btcFeed, fetchCandles, fetchTrades } from '../shared/perp-feed.js';
 
 const bad = ['1.5', '-1', '0', '', ' 1', '1e3', '0x10', 1.5, NaN, null, undefined, {}, '9'.repeat(41)];
 
@@ -95,3 +95,85 @@ test('an account whose lists are not lists, or whose weights are not shares, is 
   const j = good(); j.orders[0].side = 'hold';
   assert.throws(() => parseAccount(j), /not a side/);
 });
+
+const btcUnit = { priced_in: 'BTC', price_decimals: 12 };
+const candle = (price) => ({ t: 60, o: price, h: price, l: price, c: price, v: '3' });
+const trade = (price) => ({ ts: 60, price, size: '3', side: 'sell' });
+const usdMarkets = [
+  { market_id: 0, mark: '10000000000000', session_open: true },
+  { market_id: 1, mark: '300000000000', session_open: true },
+  { market_id: 2, mark: '10000000000', session_open: false },
+];
+
+function mockFeed(t, answer, markets = usdMarkets) {
+  const paths = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const { pathname, search, searchParams } = new URL(url);
+    const path = pathname.split('/v1/perp/')[1];
+    paths.push(path + search);
+    if (searchParams.has('priced_in')) {
+      const result = answer(path);
+      return typeof result === 'number' ? new Response(null, { status: result }) : Response.json(result);
+    }
+    if (path === 'markets') return Response.json({ markets });
+    const price = markets[Number(path.split('/')[1])].mark;
+    return Response.json({ candles: [candle(price)], trades: [trade(price)] });
+  });
+  return paths;
+}
+
+test('BTC markets, candles and trades use their own prices and keep USD marks separate', async (t) => {
+  const paths = mockFeed(t, () => ({
+    ...btcUnit, market_id: 1, interval: 60,
+    markets: [{ market_id: 1, mark: '31000000000', high_24h: '34000000000', session_open: true, halted: true }],
+    candles: [candle('32000000000')], trades: [trade('33000000000')],
+  }));
+  const usd = await fetchFeeds(), btc = await fetchBtcFeeds();
+  const pair = btcFeed(1, usd, btc);
+  assert.deepEqual([pair.mark, pair.high24h, pair.halted, usd[1].mark], [31000000000n, 34000000000n, true, 300000000000n]);
+  assert.equal(btcFeed(2, usd, btc).mark, 1000000000n);
+  assert.equal(btcFeed(0, usd, btc), null);
+  assert.equal((await fetchCandles(1, 60, 2, 'BTC'))[0].c, 32000000000n);
+  assert.equal((await fetchTrades(1, 1, 'BTC'))[0].price, 33000000000n);
+  assert.deepEqual(paths, ['markets', 'markets?priced_in=BTC', 'market/1/candles?interval=60&limit=2&priced_in=BTC', 'market/1/trades?limit=1&priced_in=BTC']);
+});
+
+test('a reported BTC pair respects a closure or halt on either USD leg', () => {
+  const usd = parseFeeds({ markets: usdMarkets });
+  const btc = parseFeeds({ markets: [{ market_id: 1, mark: '31000000000', session_open: true }] });
+  for (const id of [0, 1]) {
+    const closed = btcFeed(1, { ...usd, [id]: { ...usd[id], sessionOpen: false } }, btc);
+    assert.equal(closed.sessionOpen, false);
+    const halted = btcFeed(1, { ...usd, [id]: { ...usd[id], halted: true } }, btc);
+    assert.equal(halted.halted, true);
+  }
+  assert.deepEqual(btcFeed(1, usd, btc), btc[1]);
+});
+
+test('BTC fallback omits ratios rounded to zero or above the price limit', async (t) => {
+  const markets = [{ market_id: 0, mark: '10000000000000000' }, { market_id: 1, mark: '1' }];
+  mockFeed(t, () => ({}), markets);
+  for (const [base, btc] of [['1', '10000000000000000'], ['10000000000000000', '1']]) {
+    markets[0].mark = btc;
+    markets[1].mark = base;
+    assert.equal(btcFeed(1, await fetchFeeds(), {}), null);
+    assert.deepEqual(await fetchCandles(1, 60, 2, 'BTC'), []);
+    assert.equal((await fetchTrades(1, 1, 'BTC'))[0].price, null);
+  }
+});
+
+for (const reply of [400, 404, 503, 'empty', 'ignored', 'USD', 'wrong scale']) {
+  test(`BTC prices fall back to both USD markets for a relay response of ${reply}`, async (t) => {
+    const paths = mockFeed(t, () => {
+      if (typeof reply === 'number') return reply;
+      if (reply === 'empty') return { ...btcUnit, market_id: 1, interval: 60, markets: [], candles: [], trades: [] };
+      const unit = reply === 'ignored' ? {} : { priced_in: reply === 'USD' ? 'USD' : 'BTC', price_decimals: 8 };
+      return { ...unit, market_id: 1, interval: 60, markets: usdMarkets, candles: [candle('123')], trades: [trade('456')] };
+    });
+    const usd = await fetchFeeds(), btc = await fetchBtcFeeds();
+    assert.equal(btcFeed(1, usd, btc).mark, 30000000000n);
+    assert.equal((await fetchCandles(1, 60, 2, 'BTC'))[0].c, 30000000000n);
+    assert.equal((await fetchTrades(1, 1, 'BTC'))[0].price, 30000000000n);
+    assert.equal(paths.filter((p) => p.includes('priced_in=BTC')).length, 3);
+  });
+}

@@ -4,6 +4,8 @@
 // a level, a candle or a trade is left out, and a crossed order book or an account is refused whole.
 // Quotes are several makers' own, so a book of them may be crossed (bookOfQuotes, perp-relay.js).
 //
+// Markets, candles and trades accept priced_in=BTC. Their replies carry priced_in and
+// price_decimals (BTC, 12). Without these fields prices are in USD with 8 decimals.
 //   GET /seqob/v1/perp/markets                       { markets: [{ market_id, mark, twap60, funding, funding_rate_e8,
 //                                                      open_24h, high_24h, low_24h, volume_usd_24h, session_open, halted }] }
 //   GET /seqob/v1/perp/markets/<id>/quotes           each maker's signed quotes (shared/perp-relay.js), the live book
@@ -11,8 +13,8 @@
 //   GET /seqob/v1/perp/market/<id>/candles?interval=<s>&limit=<n>   { candles: [{ t, o, h, l, c, v }] }
 //   GET /seqob/v1/perp/market/<id>/trades?limit=<n>  { trades: [{ price, size, side, ts }] }
 import { relayGetJSON } from './book.js';
-import { marketById } from './perp-catalog.js';
-import { MAX, BPS } from './perp-math.js';
+import { BTC_MARKET, marketById } from './perp-catalog.js';
+import { MAX, BPS, RATIO_DECIMALS, RATIO_ONE, btcRatio, btcRatioCandles } from './perp-math.js';
 import { whole, priceOf, sizeOf, readEach, fetchQuotes, bookOfQuotes, notServed } from './perp-relay.js';
 
 const sideOf = (v) => { if (v !== 'buy' && v !== 'sell') throw new Error('not a side'); return v; };
@@ -48,11 +50,53 @@ export const parseTrades = (j) => readEach(j && j.trades, (t) => ({
   ts: time(t.ts), price: priceOf(t.price), size: sizeOf(t.size), side: sideOf(t.side),
 })).sort((a, b) => b.ts - a.ts);
 
-const get = (path) => relayGetJSON('chain', '/v1/perp/' + path);
+const get = (path, options) => relayGetJSON('chain', '/v1/perp/' + path, options);
+// Share one deadline across relays so a stalled read ends before the next poll.
+const feedOptions = () => ({ signal: AbortSignal.timeout(3500) });
+// A USD-only relay may ignore the query. Only an explicit BTC answer has 12-decimal prices.
+async function getBtc(path) {
+  try {
+    const j = await get(path + (path.includes('?') ? '&' : '?') + 'priced_in=BTC', feedOptions());
+    return j.priced_in === 'BTC' && j.price_decimals === RATIO_DECIMALS ? j : null;
+  } catch { return null; }
+}
+async function getUsd(path, options) {
+  const j = await get(path, options);
+  if ((j.priced_in ?? 'USD') !== 'USD' || (j.price_decimals ?? 8) !== 8) throw new Error('expected USD prices');
+  return j;
+}
 export async function fetchFeeds() {
-  const feeds = parseFeeds(await get('markets'));
+  const feeds = parseFeeds(await getUsd('markets', feedOptions()));
   if (!Object.keys(feeds).length) throw new Error('no market has a price');
   return feeds;
+}
+export const fetchBtcFeeds = async () => parseFeeds(await getBtc('markets'));
+
+// Apply the same price bounds to synthetic and reported BTC prices.
+const validPrice = (v) => v >= 1n && v <= MAX;
+function ratio(base, btc) {
+  const v = btcRatio(base, btc, RATIO_ONE);
+  return validPrice(v) ? v : null;
+}
+
+// The account and both legs of an order still use the USD feeds. Only the displayed pair
+// takes the relay's BTC figures, falling back per market when it serves just some of them.
+export function btcFeed(id, usd, btc) {
+  if (id === BTC_MARKET) return null;
+  const pair = btc[id], f = usd?.[id], b = usd?.[BTC_MARKET];
+  if (pair) return {
+    ...pair,
+    sessionOpen: pair.sessionOpen && f?.sessionOpen !== false && b?.sessionOpen !== false,
+    halted: pair.halted || f?.halted === true || b?.halted === true,
+  };
+  if (!f || !b) return null;
+  const mark = ratio(f.mark, b.mark);
+  if (mark == null) return null;
+  return {
+    mark,
+    open24h: f.open24h && b.open24h ? ratio(f.open24h, b.open24h) : null,
+    volumeUsd: f.volumeUsd, sessionOpen: f.sessionOpen && b.sessionOpen, halted: f.halted || b.halted,
+  };
 }
 // The live quotes, or the order book of a relay that serves no quotes, such as a demo's. That one is
 // read only when every relay asked has none: an empty book is an answer, and so is a view a relay calls
@@ -65,8 +109,32 @@ export async function fetchBook(id) {
   }
   return bookOfQuotes(quotes);
 }
-export const fetchCandles = async (id, interval, limit) => parseCandles(await get(`market/${id}/candles?interval=${interval}&limit=${limit}`));
-export const fetchTrades = async (id, limit = 60) => parseTrades(await get(`market/${id}/trades?limit=${limit}`));
+// Candles and trades can be available independently. Only read the two USD series
+// when the corresponding BTC series is missing or has no usable rows.
+async function series(id, pricedIn, path, parse, combine, interval) {
+  const usd = async (market) => parse(await getUsd(path(market)));
+  if (pricedIn !== 'BTC' || id === BTC_MARKET) return usd(id);
+  const j = await getBtc(path(id));
+  if (j && j.market_id === id && (interval == null || j.interval === interval)) {
+    const rows = parse(j);
+    if (rows.length) return rows;
+  }
+  const [base, btc] = await Promise.all([usd(id), usd(BTC_MARKET)]);
+  return combine(base, btc);
+}
+export const fetchCandles = (id, interval, limit, pricedIn = 'USD') => series(id, pricedIn,
+  (m) => `market/${m}/candles?interval=${interval}&limit=${limit}`, parseCandles,
+  (base, btc) => btcRatioCandles(base, btc, { one: RATIO_ONE }).filter((c) => validPrice(c.l) && validPrice(c.h)), interval);
+
+export const fetchTrades = (id, limit = 60, pricedIn = 'USD') => series(id, pricedIn,
+  (m) => `market/${m}/trades?limit=${limit}`, parseTrades, (base, btc) => {
+    // Both lists are newest first. Never price a trade with a later BTC trade.
+    let i = 0;
+    return base.map((t) => {
+      while (i < btc.length && btc[i].ts > t.ts) i++;
+      return { ...t, price: btc[i] ? ratio(t.price, btc[i].price) : null };
+    });
+  });
 
 // The wallet's answer to `getPerpAccount`, as shared/perp-math.js counts it, with its resting orders:
 //   { settle: { ticker, decimals, balance }, realized_pnl_usd,

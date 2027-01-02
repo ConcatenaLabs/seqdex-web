@@ -4,7 +4,7 @@
 // hedge, quote and margin figure is counted in whole numbers by shared/perp-math.js. The wallet
 // keeps the account and the keys: opening it, moving its margin, an order, a pledge and an exit
 // are requests it asks its owner about.
-import { $, el, openConnectModal } from '../shared/app.js';
+import { $, el, openConnectModal, openDialog } from '../shared/app.js';
 import { statusLine } from '../shared/status-line.js';
 import { onEndpointsChange } from '../shared/endpoints.js';
 import { amountAtoms, priceAtoms } from '../shared/market-book.js';
@@ -16,13 +16,13 @@ import {
   CLASSES, MARKETS, CROSS_MARKETS, BTC_MARKET, marketById, marketsOfClass, parseSymbol, symbolOf, maxLeverageOf,
 } from '../shared/perp-catalog.js';
 import {
-  E8, BPS, BTC_INIT_BPS, MIN_PLEDGE_SATS, RATIO_DECIMALS, RATIO_ONE, ceilDiv, roundHalfAway, btcRatio, btcRatioCandles,
+  E8, BPS, BTC_INIT_BPS, RATIO_DECIMALS, RATIO_ONE, ceilDiv, roundHalfAway,
   impliedBtcBook, portfolioHealth, positionPnl, hedgeSatoshis, applyFills, reducesPosition, reducesOnly, compositeFeeAtoms,
   isCrossed, collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed, toNumber,
 } from '../shared/perp-math.js';
-import { fetchFeeds, fetchBook, fetchCandles, fetchTrades, parseAccount } from '../shared/perp-feed.js';
+import { fetchFeeds, fetchBtcFeeds, btcFeed, fetchBook, fetchCandles, fetchTrades, parseAccount } from '../shared/perp-feed.js';
 import { fetchMakers, live as unexpired } from '../shared/perp-relay.js';
-import { marginAction, marginAssets, walletAtoms, planMargin } from '../shared/perp-account.js';
+import { marginAction, marginAssets, walletAtoms, planMargin, vaultActions, planPledge } from '../shared/perp-account.js';
 import { fmtPrice } from './tickers-panel.js';
 import { subscribe, state, refresh } from './store.js';
 import { go } from './nav.js';
@@ -77,7 +77,9 @@ function buildPage(root) {
     const v = el('span', 'num', NONE); v.id = id;
     metrics.append(div('t-metric' + cls, null, el('span', 't-k', label), v));
   }
-  const mbar = div('t-card t-mbar', null, div('t-mbar-pair', null, pair, about), metrics);
+  const session = el('span', 't-badge pp-session wait', 'Waiting for prices'); session.id = 'sessionBadge';
+  const details = div('t-metric', null, about, div('t-mbar-badges', null, session));
+  const mbar = div('t-card t-mbar', null, div('t-mbar-pair', null, pair, details), metrics);
 
   // Tickers | Chart | Order Book & Trades | Order Ticket.
   const side = el('aside', 't-card t-tickers-side'); side.id = 'tickersSide';
@@ -85,10 +87,9 @@ function buildPage(root) {
   side.append(div('t-head', null, el('h2', null, 'Tickers'), el('span', 't-sp'), close), div('t-tk-host', 'tickers'));
 
   const chart = el('section', 't-card t-chart'); chart.id = 'chartCard';
-  const session = el('span', 't-badge pp-session wait', 'Waiting for prices'); session.id = 'sessionBadge';
   const note = div('t-note', 'chartNote');
   chart.append(
-    div('t-head pp-tools', null, session, el('span', 't-sp'), div('pp-unit', null, el('span', 't-k', 'Priced in:'), div('t-tabs sm', 'pricedIn'))),
+    div('t-head pp-tools', null, el('span', 't-sp'), div('pp-unit', null, el('span', 't-k', 'Priced in:'), div('t-tabs sm', 'pricedIn'))),
     div('t-head', null, div('t-tabs sm', 'intervalTabs'), el('span', 't-sp'), div('t-tabs sm', 'typeTabs')),
     div('t-chartbox', null, div('t-legend', 'legend'), div('t-cv', 'priceChart'), note),
   );
@@ -191,11 +192,11 @@ function mountPerpTickers(host, { current, onPick }) {
 export function mountPerpetuals(root, life) {
   buildPage(root);
   let cur = null;                        // { market, pricedIn }
-  let feeds = null, feedError = false;
+  let feeds = null, btcFeeds = {}, feedError = false;
   // { base, btc, shown, crossed }: `shown` is the book on the page. One put together from a bid above an
   // ask is shown, and no order is counted from it.
   let books = null, bookError = false;
-  let candles = [], trades = { base: [], btc: [] };
+  let candles = [], trades = [];
   // The wallet's account: `kind` is 'none', 'unserved', 'unread', 'unopened' or 'ready', and
   // `offer` what can be done about its margin ('open', 'adjust' or null).
   let acct = { kind: 'none', key: null, data: null, offer: null };
@@ -217,6 +218,8 @@ export function mountPerpetuals(root, life) {
     if (acct.key !== key) return 'Reading your account…';
     return { unserved: NOT_SERVED, unread: 'Your account could not be read from the wallet.', unopened: 'You have no perpetuals account yet.' }[acct.kind] || null;
   };
+  const pairFeed = () => inBtc() ? btcFeeds[cur.market.id] : null;
+  const sessionOpen = (f) => f.sessionOpen && (!inBtc() || (feeds[BTC_MARKET]?.sessionOpen !== false && pairFeed()?.sessionOpen !== false));
   const btcMark = () => (feeds && feeds[BTC_MARKET] ? feeds[BTC_MARKET].mark : null);
 
   // ---- figures ----
@@ -235,16 +238,15 @@ export function mountPerpetuals(root, life) {
   }
   // What a market's figures are now, in the unit shown.
   function figuresOf(m) {
-    const f = feeds && feeds[m.id], b = inBtc() ? feeds && feeds[BTC_MARKET] : null;
-    if (!f || (inBtc() && !b)) return { price: NONE, change: { text: NONE, cls: '' }, volume: NONE };
-    const mark = inBtc() ? btcRatio(f.mark, b.mark, RATIO_ONE) : f.mark;
-    const open = !inBtc() ? f.open24h : f.open24h && b.open24h ? btcRatio(f.open24h, b.open24h, RATIO_ONE) : null;
+    const f = inBtc() ? btcFeed(m.id, feeds, btcFeeds) : feeds?.[m.id];
+    if (!f) return { price: NONE, change: { text: NONE, cls: '' }, volume: NONE };
+    const { mark, open24h: open } = f;
     let change = { text: NONE, cls: '' };
     if (open) {
       const bps = roundHalfAway((mark - open) * BPS, open);
       change = { text: (bps >= 0n ? '+' : '') + percent(bps, 2), cls: bps >= 0n ? 'up' : 'down' };
     }
-    return { mark, price: shownPrice(mark), change, volume: compactUsd(f.volumeUsd), closed: !f.sessionOpen, halted: f.halted };
+    return { mark, high: f.high24h, low: f.low24h, price: shownPrice(mark), change, volume: compactUsd(f.volumeUsd), closed: !f.sessionOpen, halted: f.halted };
   }
 
   // ---- the Tickers panel, a drawer on narrower screens ----
@@ -341,16 +343,19 @@ export function mountPerpetuals(root, life) {
     $('lastPrice').textContent = g.price;
     $('lastUsd').textContent = inBtc() && f ? '≈ $' + usdPrice(f.mark) : '';
     $('lastChange').textContent = g.change.text; $('lastChange').className = 'num ' + g.change.cls;
-    // A day's high in BTC cannot be had from two days' highs in dollars.
-    for (const [id, v] of [['statHigh', f && f.high24h], ['statLow', f && f.low24h]]) { $(id).parentElement.hidden = inBtc(); $(id).textContent = usdPrice(v); }
+    // Only the relay can give a day's high and low for the pair.
+    for (const [id, v] of [['statHigh', g.high], ['statLow', g.low]]) {
+      $(id).parentElement.hidden = inBtc() && v == null;
+      $(id).textContent = shownPrice(v);
+    }
     $('statVol').textContent = g.volume;
     const rate = f && (inBtc() ? b && f.fundingRateE8 - b.fundingRateE8 : f.fundingRateE8);
     $('statFunding').textContent = rate == null ? NONE : percent(rate, 6, 4);
     document.title = (g.mark ? g.price + ' ' : '') + label(cur.market) + ' perpetual · SeqDEX';
     const s = $('sessionBadge');
-    const [cls, text, title] = !f || feedError ? ['wait', feedError ? 'Prices unavailable' : 'Waiting for prices', '']
-      : f.halted ? ['unv', 'Market halted', 'Positions can only be reduced until it trades again.']
-        : f.sessionOpen ? ['ver', 'Session open', cur.market.regime === 0 ? 'Trades around the clock.' : 'The reference market is open.']
+    const [cls, text, title] = feedError || !g.mark || !f || (inBtc() && !b) ? ['wait', feedError ? 'Prices unavailable' : 'Waiting for prices', '']
+      : g.halted || f.halted || (inBtc() && b.halted) ? ['unv', 'Market halted', 'Positions can only be reduced until it trades again.']
+        : sessionOpen(f) ? ['ver', 'Session open', cur.market.regime === 0 ? 'Trades around the clock.' : 'The reference market is open.']
           : ['unv', 'Market closed (collar)', `Until it opens, orders are taken within ${formatFixed(BigInt(cur.market.closedCollarBps), 2, 0)}% of the last price, at half the leverage.`];
     s.className = 't-badge pp-session ' + cls; s.textContent = text; s.title = title;
   }
@@ -398,37 +403,40 @@ export function mountPerpetuals(root, life) {
   function paintTrades() {
     const box = $('trades');
     box.textContent = '';
-    // In BTC, a trade is priced by BTC's own last trade before it (both lists are newest first),
-    // and has no price when there is none: a later one was not known then.
-    const btcAt = (ts) => trades.btc.find((t) => t.ts <= ts) || null;
-    const shown = trades.base.slice(0, 40);
+    const shown = trades.slice(0, 40);
     if (!shown.length) { box.appendChild(el('p', 't-empty', 'No trades yet')); return; }
     for (const t of shown) {
-      const b = inBtc() ? btcAt(t.ts) : null, p = !inBtc() ? t.price : b && btcRatio(t.price, b.price, RATIO_ONE);
-      box.appendChild(div('row', null, el('span', t.side === 'sell' ? 'down' : 'up', shownPrice(p)), el('span', null, amountText(t.size, cur.market)), el('span', null, new Date(t.ts * 1000).toTimeString().slice(0, 8))));
+      box.appendChild(div('row', null, el('span', t.side === 'sell' ? 'down' : 'up', shownPrice(t.price)), el('span', null, amountText(t.size, cur.market)), el('span', null, new Date(t.ts * 1000).toTimeString().slice(0, 8))));
     }
   }
 
   // ---- reading ----
   // Another relay's figures are not this one's: nothing read from the last one stays while it is asked.
   function readAnew() {
-    feeds = null; feedError = false; makers = null;
+    feeds = null; btcFeeds = {}; feedError = false; makers = null;
     clearMarket();
     paintAll();
     refreshFeeds(); refreshMarket(); refreshAccount();
   }
   function clearMarket() {
-    books = null; bookError = false; candles = []; trades = { base: [], btc: [] };
+    books = null; bookError = false; candles = []; trades = [];
     paintChart(); paintTrades();
   }
-  async function refreshFeeds() {
+  function refreshFeeds() {
     const mine = ++feedReads;
-    let next = null;
-    try { next = await fetchFeeds(); } catch { /* said on the page */ }
-    if (!life.alive || mine !== feedReads) return;
-    feedError = !next;
-    if (next) feeds = next;
-    paintAll();
+    const live = () => life.alive && mine === feedReads;
+    fetchFeeds().catch(() => null).then((next) => {
+      if (!live()) return;
+      feeds = next;
+      feedError = !next;
+      paintAll();
+      if (syncDialog) syncDialog();
+    });
+    if (inBtc()) fetchBtcFeeds().then((pairs) => {
+      if (!live()) return;
+      btcFeeds = pairs;
+      paintAll();
+    });
   }
   async function refreshMarket() {
     const mine = ++reads, { market, pricedIn } = cur, cross = pricedIn === 'BTC';
@@ -442,9 +450,9 @@ export function mountPerpetuals(root, life) {
       })).then(
         (b) => { if (live()) { books = b; bookError = false; } }, () => { if (live()) { books = null; bookError = true; } },
       ).then(() => { if (live()) { paintBook(); paintTicket(); } }),
-      both((id) => fetchCandles(id, r.interval, limit)).then(([a, b]) => { if (live()) { candles = cross ? btcRatioCandles(a, b, { one: RATIO_ONE }) : a; paintChart('No trades yet'); } },
+      fetchCandles(market.id, r.interval, limit, pricedIn).then((rows) => { if (live()) { candles = rows; paintChart('No trades yet'); } },
         () => { if (live()) { candles = []; paintChart('Chart unavailable'); } }),
-      both(fetchTrades).then(([base, btc]) => { if (live()) { trades = { base, btc: btc || [] }; paintTrades(); } }, () => {}),
+      fetchTrades(market.id, 60, pricedIn).then((rows) => { if (live()) { trades = rows; paintTrades(); } }, () => {}),
     ]);
   }
   async function refreshAccount() {
@@ -458,20 +466,23 @@ export function mountPerpetuals(root, life) {
           const answer = await P.request('getPerpAccount');
           Object.assign(next, answer === null ? { kind: 'unopened' } : { kind: 'ready', data: parseAccount(answer) });
         } catch { next.kind = 'unread'; }
-        const [canOpen, canSplice] = await Promise.all([P.supports('openPerpAccount'), P.supports('splicePerpAccount')]);
+        const [canOpen, canSplice, canPledge, canExit, features] = await Promise.all([
+          P.supports('openPerpAccount'), P.supports('splicePerpAccount'), P.supports('pledgePerpBtc'), P.supports('exitPerpAccount'), P.features(),
+        ]);
         next.offer = marginAction(next, { canOpen, canSplice });
+        Object.assign(next, vaultActions(next, features, { canPledge, canExit }));
       }
     }
     if (!life.alive || mine !== acctReads || key !== accountKey()) return;
     acct = next;
     paintTicket(); paintBlotter();
-    if (marginDialog) marginDialog.sync();
+    if (syncDialog) syncDialog();
     if (acct.offer === 'open') {
       const found = await fetchMakers().catch(() => null);
       if (!life.alive || mine !== acctReads) return;
       makers = found;
       // One opened meanwhile lists their assets first too, and keeps what was picked in it.
-      if (marginDialog) marginDialog.sync();
+      if (syncDialog) syncDialog();
     }
   }
 
@@ -525,7 +536,7 @@ export function mountPerpetuals(root, life) {
     if (books && books.crossed) return { why: 'The order book is crossed: a bid is above an ask. Orders wait until it clears.' };
     if (!f || !books || (inBtc() && !btcMark())) return { why: 'Loading the order book…' };
     const buy = side === 'buy';
-    const collar = !f.sessionOpen && !f.halted ? collarOf(f.mark, m.closedCollarBps) : null;
+    const collar = !sessionOpen(f) && !f.halted && !pairFeed()?.halted ? collarOf(f.mark, m.closedCollarBps) : null;
     const inside = (p) => !collar || (p >= collar.low && p <= collar.high);
     const outside = collar && `Until the market opens, orders are taken between $${usdPrice(collar.low)} and $${usdPrice(collar.high)}.`;
     const nobody = buy ? 'Nobody is selling enough right now.' : 'Nobody is buying enough right now.';
@@ -551,7 +562,7 @@ export function mountPerpetuals(root, life) {
     if (!quote) return { why: nobody };
     const fee = compositeFeeAtoms(quote.fills, { settleScale: ready() ? acct.data.settleScale : 100n });
     const out = { quote, fee, cap, why: inside(quote.basePrice) ? null : outside };
-    out.needed = ceilDiv(quote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: f.sessionOpen }), BPS);
+    out.needed = ceilDiv(quote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: sessionOpen(f) }), BPS);
     // Each side of a pair against BTC answers for its own market. On a BTC sell limit,
     // a better bid ratio requires a larger BTC buy hedge than the limit-price preview.
     let [own, hedge] = quote.fills.map((x) => reducesPosition(positionIn(x.marketId), x.delta));
@@ -575,6 +586,10 @@ export function mountPerpetuals(root, life) {
     }
     if (f.halted && !own) out.why ||= 'This market is halted. Positions can only be reduced.';
     if (inBtc() && feeds[BTC_MARKET].halted && !hedge) out.why ||= 'BTC is halted, and this order would open or add to a BTC position.';
+    // A halt reported only for the pair does not identify which leg stopped.
+    if (pairFeed()?.halted && !f.halted && !feeds[BTC_MARKET].halted && (!own || !hedge || improvesHedge)) {
+      out.why ||= 'This market is halted. Positions can only be reduced.';
+    }
     if (reduceBox.checked && (improvesHedge || !reducesOnly(ready() ? acct.data.positions : [], quote.fills))) {
       out.why ||= !positionIn(m.id) ? 'There is no position to reduce.' : !own ? 'This is more than the position it reduces.'
         : `This would also open or add to a BTC position. Switch to USD to reduce ${m.base} only.`;
@@ -594,7 +609,7 @@ export function mountPerpetuals(root, life) {
           out.short = true;
         } else {
           const impFee = compositeFeeAtoms(improvedQuote.fills, { settleScale: acct.data.settleScale });
-          const impNeeded = ceilDiv(improvedQuote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: f.sessionOpen }), BPS);
+          const impNeeded = ceilDiv(improvedQuote.notional * marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: sessionOpen(f) }), BPS);
           let impStep = null;
           try { impStep = applyFills(acct.data, improvedQuote.fills, feeds); } catch { /* a position has no price */ }
           const impAfter = impStep && healthOf(impStep.account);
@@ -620,7 +635,7 @@ export function mountPerpetuals(root, life) {
     let qty = 0n;
     if (reduceBox.checked) qty = held ? abs(held.size) * pct / 100n : 0n;
     else if (h && f) {
-      const rate = marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: f.sessionOpen });
+      const rate = marginRateBps({ marketId: m.id, pricedIn: cur.pricedIn, leverage, sessionOpen: sessionOpen(f) });
       qty = sizeForMargin(m.id, h.available, rate, f.mark) * pct / 100n;
       // The book's prices are not the mark: step down until what it really takes fits.
       for (let n = 0; n < 40 && qty > 0n && (plan(qty) || {}).short; n++) qty = qty * 98n / 100n;
@@ -655,7 +670,7 @@ export function mountPerpetuals(root, life) {
     box.appendChild(facts);
   }
   function paintLeverage() {
-    const f = feeds && feeds[cur.market.id], max = maxLeverageOf(cur.market, !f || f.sessionOpen);
+    const f = feeds && feeds[cur.market.id], max = maxLeverageOf(cur.market, !f || sessionOpen(f));
     if (leverage > max) leverage = max;
     const under = [2, 3, 5, 10, 20].filter((x) => x < max).slice(-3);
     const box = $('levTabs');
@@ -709,27 +724,43 @@ export function mountPerpetuals(root, life) {
     $('marginBtn').hidden = !offer;
     $('marginBtn').textContent = offer === 'adjust' ? 'Adjust margin' : 'Open account';
     $('marginBtn').disabled = busy;
-    $('exitBtn').disabled = busy || !ready();
-    $('exitBtn').title = noAccount() || '';
+    $('pledgeBtn').disabled = busy;
+    $('exitBtn').disabled = busy || !ready() || !acct.exit;
+    $('exitBtn').title = noAccount() || (acct.exit ? '' : 'Exit is unavailable for this account.');
     status.paint();
   }
 
+  function checkTransaction(r) {
+    if (typeof r?.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(r.txid)) throw new Error('The wallet did not say whether this went through. Check your wallet before you try again');
+  }
   // Asks the wallet, and says what came of it unless the account or the page is another by then.
   async function ask(method, params, done) {
     const key = accountKey();
     const mine = () => life.alive && key === accountKey();
+    const vault = method === 'pledgePerpBtc' || method === 'exitPerpAccount';
     busy = true;
     status.say('status', 'Waiting for your approval in the wallet…');
     paintTicket();
     try {
       if (!(await P.supports(method))) throw new Error(NOT_SERVED);
+      if (vault && !(await P.features()).has('perp-vault')) throw new Error(NOT_SERVED);
       if (!mine()) return;
       const r = await P.request(method, params);
-      if (mine()) status.say('status ok', done(r || {}));
+      if (!mine()) return;
+      if (vault) checkTransaction(r);
+      status.say('status ok', done(r || {}));
       return r || {};
     } catch (e) {
       const m = (e && e.message) || 'The wallet did not answer.';
-      if (mine()) status.say('status err', /reject|declin|denied/i.test(m) ? 'You declined in the wallet. Nothing was changed.' : sentence(m));
+      const declined = vault ? m === 'the user rejected the request' : /reject|declin|denied/i.test(m);
+      const preApproval = m === 'the approval window was closed' || m === 'approval timed out' || m === 'the request was cancelled'
+        || String(m).startsWith('could not open the approval window:') || m === 'The wallet could not verify the request.';
+      const refused = m === NOT_SERVED || m === 'the wallet is locked' || m === 'this site is not connected; call connect first'
+        || /Nothing was signed\.?$/.test(m) || ['INVALID_PARAMS', 'SEQDEX_UNAVAILABLE', 'SEQDEX_MISMATCH'].includes(e?.code);
+      const uncertain = vault && !preApproval && (e?.code === 'SEQDEX_FAILED' || (!declined && !refused));
+      const failure = uncertain ? 'The wallet could not confirm the outcome. Check your wallet before trying again.'
+        : declined ? 'You declined in the wallet. Nothing was changed.' : sentence(m);
+      if (mine()) status.say('status err', failure);
       return null;
     } finally {
       busy = false;
@@ -746,73 +777,52 @@ export function mountPerpetuals(root, life) {
     });
     if (r && life.alive && cur.market === m) { $('fSize').value = ''; reduceBox.checked = false; paintTicket(); refreshMarket(); }
   }
-  function exit() {
-    if (!busy && ready()) ask('exitPerpAccount', {}, () => 'Exit started. Your wallet shows when your funds are back.');
+  // The wallet asks for approval. Keep the wait and payout terms visible while it does.
+  async function exit() {
+    if (busy || closeDialog || !ready() || !acct.exit) return;
+    const key = accountKey();
+    const dismiss = button('t-btn', 'Close', 'exitClose', () => close());
+    const close = showDialog('exitModal', 'Exit to wallet', [
+      el('p', 'cm-sub', 'Review the exit in your wallet. You can approve or decline it there.'),
+      el('p', 't-small', 'The wait starts at 120 Sequentia blocks and can restart. It may take longer to receive your funds. The amount depends on prices when your positions close.'),
+      div('cm-actions', null, dismiss),
+    ], dismiss);
+    syncDialog = () => { if (key !== accountKey()) close(); };
+    const r = await ask(acct.exit.method, undefined, () => 'Exit started. Your wallet shows when your funds are back.');
+    if (closeDialog === close) close();
+    if (r && life.alive) refresh();
   }
 
   // ---- the dialogs, one at a time ----
-  let closeDialog = null;
+  let closeDialog = null, syncDialog = null;
   life.add(() => { if (closeDialog) closeDialog(); });
-  // Puts `content` in a dialog on the page and returns what closes it, by which the focus goes
-  // back to where it was.
-  function showDialog(id, title, content, focus, onclose = () => {}) {
-    const back = document.activeElement;
-    const modal = div('cm-backdrop', id), dialog = div('cm-dialog');
-    modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true'); modal.setAttribute('aria-label', title);
-    const shutBtn = button('cm-close', '✕', null, () => close()); shutBtn.setAttribute('aria-label', 'Close');
-    dialog.append(div('cm-head', null, el('h2', null, title), shutBtn), div('cm-body', null, ...content));
-    modal.appendChild(dialog);
-    const onKey = (e) => {
-      if (e.key === 'Escape') { close(); return; }
-      if (e.key !== 'Tab') return;
-      // The keyboard stays in the dialog while it is open.
-      const stops = [...dialog.querySelectorAll('button, input, select')].filter((x) => !x.disabled), i = stops.indexOf(document.activeElement);
-      if (e.shiftKey ? i <= 0 : i === stops.length - 1) { e.preventDefault(); stops[e.shiftKey ? stops.length - 1 : 0].focus(); }
-    };
-    function close() {
-      closeDialog = null;
-      document.removeEventListener('keydown', onKey);
-      modal.remove();
-      onclose();
-      if (back && back.isConnected) back.focus();
-    }
-    closeDialog = close;
-    modal.onclick = (e) => { if (e.target === modal) close(); };
-    document.addEventListener('keydown', onKey);
-    document.body.appendChild(modal);
-    focus.focus();
-    return close;
+  function showDialog(id, title, content, focus) {
+    closeDialog = openDialog(id, title, content, focus, () => { closeDialog = syncDialog = null; });
+    return closeDialog;
   }
 
   // ---- pledging bitcoin as collateral ----
   function openPledge() {
     if (closeDialog || busy) return;
+    const key = accountKey();
     const amount = field('pledgeAmount', 'Amount', 'pledgeUnit', 'pledgeHave');
     const est = div('t-est', 'pledgeEstimate');
     const send = button('t-btn cm-primary', 'Request in wallet', 'pledgeGo');
     const cancel = button('t-btn', 'Cancel', 'pledgeCancel', () => close());
     const content = [
-      el('p', 'cm-sub', 'Your bitcoin stays on Bitcoin: no bridge, and nobody holds it for you. It can be taken only to cover losses on your positions.'),
+      el('p', 'cm-sub', 'Your bitcoin stays on Bitcoin. Losses on your positions can use up to the full amount you pledge.'),
       amount, est,
-      el('p', 't-small', 'It counts as margin for about 23 days. You get it back when your account is settled, or by yourself after about 30 days. Your wallet shows the exact terms before you sign.'),
+      el('p', 't-small', 'It counts as margin for about 23 days. Without an early release, the wait is 4,320 to 4,608 Bitcoin blocks. Your wallet shows the exact terms before you approve.'),
       div('cm-actions', null, send, cancel),
     ];
     const input = amount.querySelector('input');
     amount.querySelector('small').textContent = 'BTC';
-    const have = () => { try { const b = state.spendable || state.held; return state.account && b.BTC != null ? BigInt(b.BTC) : null; } catch { return null; } };
-    const read = () => {
-      const locked = ready() && acct.data.btcPledge;
-      if (locked) return { why: `${btcAmount(locked.sats)} is pledged already. You can pledge more once it is released.` };
-      if (!input.value.trim()) return { why: '' };
-      let sats;
-      try { sats = amountAtoms(input.value, 8); } catch (e) { return { why: sentence(e.message) }; }
-      if (sats < MIN_PLEDGE_SATS) return { sats, why: `The smallest amount is ${btcAmount(MIN_PLEDGE_SATS)}.` };
-      if (have() != null && sats > have()) return { sats, why: 'This is more BTC than your wallet has.' };
-      return { sats, why: null };
-    };
+    const read = () => planPledge({
+      text: input.value, have: walletAtoms(state, 'BTC'), data: ready() ? acct.data : null, canPledge: ready() && acct.canPledge,
+    });
     const paint = () => {
-      const { sats, why } = read(), mark = btcMark();
-      amount.querySelector('em').textContent = have() == null ? '' : 'Your wallet: ' + btcAmount(have());
+      const { sats, why, method } = read(), mark = btcMark(), have = walletAtoms(state, 'BTC');
+      amount.querySelector('em').textContent = have == null ? '' : 'Your wallet: ' + btcAmount(have);
       est.textContent = '';
       const line = (k, v, id) => { const s = el('span', null, v); s.id = id; est.appendChild(div(null, null, el('span', null, k), s)); };
       if (sats && mark && !feedError) {
@@ -822,25 +832,27 @@ export function mountPerpetuals(root, life) {
         const h = ready() ? healthOf(acct.data) : null;
         if (h) line('Available margin after', money(h.available + counted), 'pledgeAfter');
       }
-      const stop = accountKey() ? noAccount() || why : why;
+      const stop = key ? noAccount() || (!acct.canPledge ? 'Pledging BTC is unavailable for this account.' : why) : why;
       if (stop) est.appendChild(el('div', 't-est-high', stop));
-      send.textContent = accountKey() ? 'Request in wallet' : 'Connect Wallet';
-      send.disabled = !!accountKey() && (stop !== null);
+      send.textContent = key ? 'Request in wallet' : 'Connect Wallet';
+      send.disabled = !!key && !method;
     };
     input.oninput = paint;
     send.onclick = () => {
-      if (!accountKey()) { close(); openConnectModal(); return; }
-      const { sats, why } = read();
-      if (why !== null || !ready()) return;
+      if (key !== accountKey() || busy) return;
+      if (!key) { close(); openConnectModal(); return; }
+      const plan = read();
+      if (!plan.method) return;
       close();
-      ask('pledgePerpBtc', { sats: sats.toString() }, () => `${btcAmount(sats)} is being pledged. It counts as margin once Bitcoin confirms it.`);
+      ask(plan.method, plan.params, () => `${btcAmount(plan.sats)} is being pledged. It counts as margin once Bitcoin confirms it.`)
+        .then((r) => { if (r && life.alive) refresh(); });
     };
     paint();
     const close = showDialog('pledgeModal', 'Pledge BTC as collateral', content, input);
+    syncDialog = () => { if (key === accountKey()) paint(); else close(); };
   }
 
   // ---- opening the account, and moving margin into it or out of it ----
-  let marginDialog = null;               // { sync }, while it is on the page
   function openMargin() {
     const action = marginOffer(), key = accountKey();
     if (closeDialog || busy || !action) return;
@@ -903,7 +915,7 @@ export function mountPerpetuals(root, life) {
       close();
       const what = `${formatFixed(plan.amount, asset.precision)} ${asset.ticker}`;
       ask(plan.method, plan.params, (r) => {
-        if (typeof r?.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(r.txid)) throw new Error('The wallet did not say whether this went through. Check your wallet before you try again');
+        checkTransaction(r);
         return opening ? `Your account is being opened with ${what}.` : plan.params.direction === 'withdraw' ? `${what} is on its way to your wallet.` : `${what} is being added to your margin.`;
       }).then((r) => { if (r && life.alive) refresh(); });
     };
@@ -912,9 +924,9 @@ export function mountPerpetuals(root, life) {
       note, ...(opening ? [] : [ways]), pickField, amount, est,
       el('p', 't-small', 'Your wallet shows the network fee and the exact terms before you approve.'),
       div('cm-actions', null, send, cancel),
-    ], input.disabled ? cancel : input, () => { marginDialog = null; });
+    ], input.disabled ? cancel : input);
     // What it asks for is of one account in one state: once that is another, it is out of date.
-    marginDialog = { sync() { if (marginOffer() === action && key === accountKey()) { syncOptions(); paint(); } else close(); } };
+    syncDialog = () => { if (marginOffer() === action && key === accountKey()) { syncOptions(); paint(); } else close(); };
   }
 
   // ---- positions and open orders ----
@@ -983,7 +995,9 @@ export function mountPerpetuals(root, life) {
   // ---- which market is on the page ----
   function paintAll() { tickers.paint(figuresOf); paintHeader(); paintBook(); paintTicket(); paintBlotter(); }
   function select(next, { push = false } = {}) {
+    const unitChanged = cur?.pricedIn !== next.pricedIn;
     cur = next;
+    if (unitChanged) { btcFeeds = {}; refreshFeeds(); }
     const u = new URL(location.href);
     u.searchParams.set('market', symbolOf(cur.market, cur.pricedIn));
     if (u.href !== location.href) history[push ? 'pushState' : 'replaceState'](null, '', u);
@@ -1000,7 +1014,6 @@ export function mountPerpetuals(root, life) {
   const fromUrl = () => parseSymbol(new URLSearchParams(location.search).get('market')) || { market: MARKETS[BTC_MARKET], pricedIn: 'USD' };
 
   select(fromUrl());
-  refreshFeeds();
   life.add(subscribe(() => refreshAccount()));
   life.add(onEndpointsChange(readAnew));
   life.every(() => { refreshFeeds(); refreshMarket(); }, POLL_MS);

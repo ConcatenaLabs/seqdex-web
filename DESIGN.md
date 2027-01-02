@@ -84,10 +84,12 @@ default-mode contract (`sequentia-web-wallet/docs/DEFAULT_MODE.md`, "SeqDEX").
 - **Perpetuals** (`perpetuals.html`, `js/perpetuals-page.js`): `Tickers | Chart | Order Book &
   Trades | Order Ticket` in the same four columns, for the 25 markets of `shared/perp-catalog.js`
   in four classes, `?market=ETH-USD` or `?market=ETH-BTC`. `Priced in: USD | BTC` shows any
-  market but BTC itself against BTC: its book, its candles and its order are the market's and
-  BTC's put together, and the two fills pay one fee of 2 bps. The badge reads `Session open` or
-  `Market closed (collar)`. The ticket carries the account's margin health, `Pledge BTC` and
-  `Exit to wallet`. Above those, `Open account` shows while the wallet answers that there is no
+  market but BTC itself against BTC. The book and the order combine the market and BTC,
+  and the two fills pay one fee of 2 bps. The header badge reads `Session open`,
+  `Market closed (collar)` or `Market halted`. The ticket carries the account's margin health,
+  `Pledge BTC` and `Exit to wallet`. Each action requires an open account and a wallet that
+  lists both `perp-vault` and the method. The wallet asks for approval once per request.
+  Above those, `Open account` shows while the wallet answers that there is no
   account or one nothing was ever put into, and `Adjust margin` (deposit or withdraw) while there
   is one; neither shows after a failed read or for a wallet that does not list the method. Both
   take only the verified USDC, USDT or USDC.e of the registry, with six decimals
@@ -404,9 +406,11 @@ assets its live makers settle in (`/seqob/v1/perp/makers`) come first when an ac
 (`shared/perp-relay.js`, in the shapes of `seqobd`). A relay that serves no quotes (HTTP 404) is
 read at `/seqob/v1/perp/market/<id>/orderbook`, as a demo serves it; an empty or failed live book
 is never replaced by that one. Prices, candles and trades are `/seqob/v1/perp/markets` and
-`/seqob/v1/perp/market/<id>/` `candles` and `trades` (`shared/perp-feed.js`). `seqobd` does not serve
-these yet; until it does, the page shows the live book, says that prices are unavailable and sends
-no order. No mark is made up from the quotes.
+`/seqob/v1/perp/market/<id>/` `candles` and `trades` (`shared/perp-feed.js`). For BTC pairs the
+page requests `priced_in=BTC` on all three. It uses the relay's 12-decimal BTC prices where
+available and computes missing series from the two USD markets. Funding, margin and orders
+still use the USD markets. Without USD prices the page can show the live book but sends no
+order. No mark is made up from the quotes.
 
 In developer mode `rooms.html` adds two panels of diagnostics below the rooms
 (`js/diagnostics-panel.js`). One checks a funding transaction and its `SEQDEX1` disclosure in the
