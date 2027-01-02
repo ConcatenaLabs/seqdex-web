@@ -710,7 +710,7 @@ export async function fetchJsonFromEndpoints(
     try {
       const resp = await fetchFn(url, withTimeoutSignal(init, timeoutMs));
       if (!resp.ok) {
-        lastErr = new Error('HTTP ' + resp.status);
+        lastErr = Object.assign(new Error('HTTP ' + resp.status), { status: resp.status });
         continue;
       }
       if (resp.headers && typeof resp.headers.get === 'function') {

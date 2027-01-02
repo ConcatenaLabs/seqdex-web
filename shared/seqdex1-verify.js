@@ -948,9 +948,9 @@ export function verifyMerkleBranch(txid, merkleRoot, proof) {
   }
 }
 
-// Reads the input count and the outputs of a stripped Sequentia transaction (witness flag 0). An
-// issuance carries a 1-byte denomination after its inflation keys, which Elements does not have.
-export function readStrippedTransaction(raw) {
+// Reads a Sequentia transaction, with its witnesses only where `witnesses` allows them. An issuance
+// carries a 1-byte denomination after its inflation keys, which Elements does not have.
+function readAnyTransaction(raw, witnesses) {
   const b = toBytes(raw, 'transaction');
   const view = new DataView(b.buffer);
   let at = 0;
@@ -986,7 +986,8 @@ export function readStrippedTransaction(raw) {
   };
 
   take(4); // version
-  if (byte() !== 0) bad('witness flag is not zero');
+  const flag = byte();
+  if (flag !== 0 && !(witnesses && flag === 1)) bad(witnesses ? `witness flag ${flag}` : 'witness flag is not zero');
   const inputCount = count();
   for (let i = 0; i < inputCount; i++) {
     take(32);
@@ -1019,8 +1020,44 @@ export function readStrippedTransaction(raw) {
     });
   }
   take(4); // lock time
+  const end = at;
+  // All witnesses come after the lock time: for each input its two issuance proofs, its stack and its
+  // peg-in stack, then for each output its two proofs.
+  const stacks = [];
+  if (flag === 1) {
+    const stack = () => {
+      const items = [];
+      for (let n = count(); n > 0; n--) items.push(script());
+      return items;
+    };
+    for (let i = 0; i < inputCount; i++) {
+      script();
+      script();
+      stacks.push(stack());
+      stack();
+    }
+    for (let i = 0; i < outputCount; i++) {
+      script();
+      script();
+    }
+  }
   if (at !== b.length) bad(`${b.length - at} trailing bytes`);
+  return { bytes: b, end, inputCount, outputs, stacks };
+}
+
+// Reads the input count and the outputs of a stripped Sequentia transaction (witness flag 0).
+export function readStrippedTransaction(raw) {
+  const { inputCount, outputs } = readAnyTransaction(raw, false);
   return { inputCount, outputs };
+}
+
+// Reads a whole transaction as a node relays it: its txid, which commits to the outputs and not to the
+// witnesses, its outputs, and the witness stack of each input (none without the witness flag).
+export function readTransaction(raw) {
+  const { bytes, end, inputCount, outputs, stacks } = readAnyTransaction(raw, true);
+  const stripped = bytes.slice(0, end);
+  stripped[4] = 0;
+  return { txid: sha256d(stripped), strippedTx: stripped, inputCount, outputs, witnesses: stacks };
 }
 
 // ---- 7. The six-step pipeline ----
@@ -1164,23 +1201,34 @@ function checkTerms(policy, o, outputs) {
   if (ceilPrice(t.minLot, t.rateNum, t.rateDen) < minPayment || (t.bidNum > 0n && t.minLot < minPayment)) {
     fail('SEQDEX1_MIN_LOT', `A fill of MIN_LOT owes no fee at ${floor} bps`);
   }
-  if (o.poolBuy && t.bidNum === 0n) fail('SEQDEX1_TERMS', 'Offer has no pool bid');
-  const { scriptPubKey } = deriveCovenantOutput(o.cmr, d.tapData);
+  verifyFundingOutput({ terms: d, poolBuy: o.poolBuy }, outputs);
+  return t;
+}
+
+// Checks that the outputs of a transaction are the covenant a disclosure describes, under its
+// template's published CMR, in the explicit assets it names and with enough in them to fill. It judges
+// neither the fee nor the payout script: validateDisclosure does.
+export function verifyFundingOutput({ terms: d, poolBuy = false }, outputs) {
+  const t = decodeTapData(d.template, d.tapData);
+  if (d.vout >= outputs.length || (d.template === TEMPLATE_POOL && d.pairVout >= outputs.length)) {
+    fail('TX_FUNDING', 'Missing funding output');
+  }
+  if (poolBuy && t.bidNum === 0n) fail('SEQDEX1_TERMS', 'Offer has no pool bid');
+  const { scriptPubKey } = deriveCovenantOutput(canonicalCmr(d.template), d.tapData);
   const matches = (out, asset) => out.asset != null && bytesEqual(out.asset, asset)
     && out.value != null && out.value > 0n && !out.hasNonce && bytesEqual(out.script, scriptPubKey);
   const base = outputs[d.vout];
-  if (!matches(base, t.assetA) || (!o.poolBuy && base.value < t.minLot)) {
+  if (!matches(base, t.assetA) || (!poolBuy && base.value < t.minLot)) {
     fail('SEQDEX1_FUNDING_OUTPUT', 'Funding output does not match the covenant or its minimum lot');
   }
   if (d.template === TEMPLATE_POOL) {
     const quote = outputs[d.pairVout];
     if (!matches(quote, t.assetB)) fail('SEQDEX1_FUNDING_OUTPUT', 'Invalid paired pool output');
     // A pool lists only what it holds above its reserves.
-    if (o.poolBuy ? quote.value <= t.reserveQuote : base.value < t.reserveBase + t.minLot) {
+    if (poolBuy ? quote.value <= t.reserveQuote : base.value < t.reserveBase + t.minLot) {
       fail('SEQDEX1_POOL_DEPTH', 'Insufficient pool depth above its reserves');
     }
   }
-  return t;
 }
 
 // The txid leaves witnesses out. The disclosure's bytes rest on the peers that agree on them, at

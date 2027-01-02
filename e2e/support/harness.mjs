@@ -2,7 +2,7 @@
 // fixtures, a clock that stands still, and a page that may report no problem of its own.
 import { test as base, expect } from '@playwright/test';
 import { NOW_MS } from './fixtures.mjs';
-import { answer, isRelayPath } from './relay.mjs';
+import { answer, isRelayPath, takesPost } from './relay.mjs';
 import { siteFile, startSite } from './site.mjs';
 import { connectedWallet } from './wallet.mjs';
 
@@ -15,6 +15,10 @@ export const test = base.extend({
   // The connected wallet (wallet.mjs), 'user', 'developer', 'perps' or one of them changed; null
   // leaves the page without a wallet.
   wallet: [null, { option: true }],
+
+  // What the relay answers in place of the fixtures, by path: [status, json]. An error among these is
+  // the check's own, and no problem of the page.
+  relayAnswers: [{}, { option: true }],
 
   site: [async ({}, use) => {
     const site = await startSite();
@@ -30,17 +34,19 @@ export const test = base.extend({
   },
 
   // Opens one of the site's pages.
-  open: async ({ context, page, site, wallet, problems }, use) => {
+  open: async ({ context, page, site, wallet, relayAnswers, problems }, use) => {
+    const meant = (href) => { try { return (relayAnswers[new URL(href).pathname] || [0])[0] >= 400; } catch { return false; } };
     const attach = (p) => {
       p.on('pageerror', (e) => problems.push(`page error: ${e.stack || e.message}`));
       p.on('console', (m) => {
         // The site reports an exception it caught in a view or a wallet handler as a warning.
         const caught = m.type() === 'warning' && /^\[(store|provider)\]/.test(m.text());
+        if (m.type() === 'error' && /^Failed to load resource/.test(m.text()) && meant(m.location().url)) return;
         if (m.type() === 'error' || caught) problems.push(`console ${m.type()}: ${m.text()} (${m.location().url})`);
       });
       p.on('response', (res) => {
         const url = new URL(res.url());
-        if (url.origin === site.origin && res.status() >= 400) {
+        if (url.origin === site.origin && res.status() >= 400 && !meant(res.url())) {
           problems.push(`unexpected HTTP ${res.status()}: ${res.request().method()} ${url.href}`);
         }
       });
@@ -52,11 +58,13 @@ export const test = base.extend({
       const url = new URL(req.url());
       const own = url.origin === site.origin;
       if ((own || url.origin === RELAY_HOST) && isRelayPath(url.pathname)) {
-        if (req.method() !== 'GET' && req.method() !== 'HEAD') {
+        if (req.method() !== 'GET' && req.method() !== 'HEAD' && !(req.method() === 'POST' && takesPost(url.pathname))) {
           problems.push(`unexpected relay method: ${req.method()} ${url.href}`);
           return route.abort();
         }
-        const json = answer(url);
+        const [status, given] = relayAnswers[url.pathname] || [];
+        if (status) return route.fulfill({ status, json: given, headers: { 'access-control-allow-origin': '*' } });
+        const json = answer(url, req.method());
         if (json) return route.fulfill({ json, headers: { 'access-control-allow-origin': '*' } });
       } else if (own && url.pathname === LOGO) {
         return route.fulfill({ contentType: 'image/svg+xml', body: await siteFile('shared/sequentia-mark.svg') });

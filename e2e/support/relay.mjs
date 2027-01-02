@@ -4,14 +4,20 @@
 import * as F from './fixtures.mjs';
 
 const PERP = /^\/v1\/perp\/market\/(\d+)\/(orderbook|candles|trades)$/;
+const QUOTES = /^\/v1\/perp\/markets\/(\d+)\/quotes$/;
+const CROSS = '/seqob/v1/perp/cross';
 const MARKET = /^\/v1\/market\/([^/]+)\/([^/]+)\/(ticker|candles|trades|fills|orderbook)$/;
 
 export function isRelayPath(path) {
   return path === '/prices' || path.startsWith('/registry/') || path.startsWith('/seqob');
 }
 
-export function answer(url) {
+// The one path the site posts to: it asks whether a crossing fits, and the relay keeps nothing of it.
+export const takesPost = (path) => path === CROSS;
+
+export function answer(url, method = 'GET') {
   const path = url.pathname;
+  if (path === CROSS) return method === 'POST' ? F.perpCross : null;
   if (path === '/prices') return F.prices;
   if (path === '/registry/index.minimal.json') return F.registry;
   const mount = F.MOUNTS.find((m) => path.startsWith(`/${m}/`));
@@ -22,6 +28,10 @@ export function answer(url) {
   if (mount === 'seqob' && sub === '/v1/rounds') return { rounds: F.rounds };
   const number = (key, fallback) => Number(url.searchParams.get(key) || fallback);
   if (mount === 'seqob' && sub === '/v1/perp/markets') return { markets: F.perpMarkets };
+  if (mount === 'seqob' && sub === '/v1/perp/makers') return { makers: F.perpMakers };
+  if (mount === 'seqob' && sub === '/v1/locks') return { locks: F.perpLocks };
+  const quoted = mount === 'seqob' && QUOTES.exec(sub);
+  if (quoted) return Number(quoted[1]) < F.PERP_COUNT ? { market_id: Number(quoted[1]), quotes: F.perpQuotes(Number(quoted[1])) } : null;
   const perp = mount === 'seqob' && PERP.exec(sub);
   if (perp) {
     const id = Number(perp[1]);

@@ -73,6 +73,8 @@ merged book and pair orientation (`shared/market-book.js`), the Tickers panel
 `test/pairing.test.mjs`), multi-endpoint resolution and URL validation
 (`shared/endpoints.js`), client-side raw Sequentia header anchor, Bitcoin PoW,
 Merkle proof, and multi-peer unanimity verification (`shared/light-verify.js`),
+the `SEQDEX1` checks of the developer rooms (`shared/seqdex1-diagnostics.js`), the live
+perpetuals relay, on answers recorded from `seqobd` (`shared/perp-relay.js`),
 and order status copy (`shared/order-words.js`, `shared/status-line.js`). CI runs
 them on every pull request and on `master` (`.github/workflows/tests.yml`).
 

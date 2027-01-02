@@ -1,7 +1,7 @@
 // Perpetuals (perpetuals.html): the four-column terminal over the 25 markets, in US dollars and
 // in BTC, its ticket, the pledge of bitcoin and the exit.
 import { test, expect, box, expectDarkChassis, expectNoSidewaysScroll, backgroundLuminance } from '../support/harness.mjs';
-import { perpMarkets } from '../support/fixtures.mjs';
+import { perpMarkets, perpQuotes } from '../support/fixtures.mjs';
 
 const PAGE = '/perpetuals.html';
 const COLUMNS = ['#tickersSide', '#chartCard', '#bookCard', '#ticketCard'];
@@ -462,7 +462,8 @@ test.describe('a wallet that offers perpetuals', () => {
 
   test('a market order past what the book holds within 1% asks for what was shown', async ({ page, open }) => {
     const level = (usd, units) => ({ price: String(usd * 1e8), size: String(units * 1e8) });
-    await page.route('**/v1/perp/market/1/orderbook', (route) => route.fulfill({ json: { bids: [level(2999, 1)], asks: [level(3000, 1), level(3030, 0.5), level(3100, 9)] } }));
+    const quotes = perpQuotes(1, { bids: [level(2999, 1)], asks: [level(3000, 1), level(3030, 0.5), level(3100, 9)] });
+    await page.route('**/v1/perp/markets/1/quotes', (route) => route.fulfill({ json: { market_id: 1, quotes } }));
     await open(PAGE + '?market=ETH-USD');
     await expect(page.locator('#mAvail')).toBeVisible();
     await ready(page);

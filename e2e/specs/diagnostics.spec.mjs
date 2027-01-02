@@ -1,0 +1,162 @@
+// The diagnostics of the developer rooms: what the light verifier makes of a funded SEQDEX1 offer, and
+// what the live relay serves. They are drawn only while the wallet is in developer mode.
+import { test, expect, expectDarkChassis, expectNoSidewaysScroll } from '../support/harness.mjs';
+import { wallet as holdings } from '../support/fixtures.mjs';
+import { DRIP, fundingTx } from '../support/funding.mjs';
+
+const TX = fundingTx();
+const API = 'https://sequentiatestnet.com/api';
+const CROSS = '/seqob/v1/perp/cross';
+const row = (page, key) => page.locator(`#diagRows [data-check="${key}"]`);
+const states = (page) => page.locator('#diagRows [data-check]').evaluateAll((all) => Object.fromEntries(all.map((r) => [r.dataset.check, r.querySelector('.pill').textContent])));
+// The one Sequentia peer a visitor has, answering for `tx`.
+const peer = (page, tx, change = {}) => page.route(API + '/**', (route) => {
+  const path = new URL(route.request().url()).pathname.slice('/api'.length);
+  const a = { ...tx.answers, ...change }[path];
+  return route.fulfill({ status: a === undefined ? 404 : 200, headers: { 'access-control-allow-origin': '*' }, contentType: 'text/plain', body: typeof a === 'string' ? a : JSON.stringify(a ?? null) });
+});
+async function verify(page, text, drip = '') {
+  await page.locator('#diagInput').fill(text);
+  await page.locator('#diagDrip').fill(drip);
+  await page.locator('#diagRun').click();
+  await expect(page.locator('#diagStatus')).not.toHaveText('Checking…');
+}
+
+// The rooms ask any wallet for its channels.
+for (const wallet of [null, { mode: 'user', answers: { lnChannels: holdings.channels } }]) {
+  test.describe(wallet ? 'wallet in user mode' : 'no wallet', () => {
+    test.use({ wallet });
+    test('there are none, and nothing is asked for them', async ({ page, open }) => {
+      const paths = [];
+      page.on('request', (r) => paths.push(new URL(r.url()).pathname));
+      await open('/rooms.html');
+      await expect(page.locator('.tile')).toHaveCount(4);
+      await expect(page.locator('#liveChain')).toContainText('15 resting orders');
+      await page.waitForLoadState('networkidle');
+      await expect(page.locator('#diagnostics')).toHaveCount(0);
+      expect(await page.locator('body').innerText()).not.toMatch(/SEQDEX1|diagnostic|drip|quotes/i);
+      expect(paths.filter((p) => /\/v1\/perp\/|\/v1\/locks|^\/api\//.test(p))).toEqual([]);
+    });
+  });
+}
+
+test.describe('wallet in developer mode', () => {
+  test.use({ wallet: 'developer' });
+
+  test('the panels look like the rooms and leave with the mode', async ({ page, open }) => {
+    await page.addInitScript(() => { window.handlers = {}; window.sequentia.on = (name, f) => { (window.handlers[name] ||= []).push(f); }; });
+    await open('/rooms.html');
+    await expect(page.locator('#diagnostics .room-panel')).toHaveCount(2);
+    await expect(page.locator('.tile')).toHaveCount(6);
+    await expectDarkChassis(page, '#diagnostics .room-panel');
+    await expectNoSidewaysScroll(page);
+    expect(await page.locator('#diagnostics').innerText()).not.toMatch(/[\u2013\u2014]/);
+    await page.evaluate(() => window.handlers.modeChanged.forEach((f) => f({ mode: 'user' })));
+    await expect(page.locator('#diagnostics')).toHaveCount(0);
+    await expect(page.locator('.tile')).toHaveCount(4);
+    await page.evaluate(() => window.handlers.modeChanged.forEach((f) => f({ mode: 'developer' })));
+    await expect(page.locator('#diagnostics .room-panel')).toHaveCount(2);
+  });
+
+  test('a funded offer is checked row by row, and what did not run is not called passed', async ({ page, open }) => {
+    await peer(page, TX);
+    await open('/rooms.html');
+    await verify(page, TX.txid, DRIP);
+    expect(await states(page)).toEqual({
+      inclusion: 'passed', finality: 'not run', transaction: 'passed', disclosure: 'passed', covenant: 'passed', payout: 'passed', policy: 'passed', completion: 'not run',
+    });
+    await expect(page.locator('#diagStatus')).toHaveText('6 passed, 0 failed, 2 not run.');
+    await expect(row(page, 'inclusion')).toContainText('Block 12345, from 1 peer; its Bitcoin anchor 143437 was not checked');
+    await expect(row(page, 'disclosure')).toContainText('at 3/2, 5 bps');
+    await expectNoSidewaysScroll(page);
+    // Without the script that fees pay, the fee is not judged.
+    await verify(page, TX.txid);
+    await expect(row(page, 'policy').locator('.pill')).toHaveText('not run');
+  });
+
+  test('a fault is named by its code', async ({ page, open }) => {
+    const short = fundingTx({ value: 1999 });
+    await peer(page, short);
+    await open('/rooms.html');
+    await verify(page, short.txid, DRIP);
+    await expect(row(page, 'covenant')).toContainText('SEQDEX1_FUNDING_OUTPUT');
+    await expect(row(page, 'covenant').locator('.pill')).toHaveText('failed');
+    await expect(page.locator('#diagStatus')).toHaveText('5 passed, 1 failed, 2 not run.');
+    await expect(page.locator('#diagStatus')).toHaveClass(/\berr\b/);
+  });
+
+  test('another transaction under the same id is refused', async ({ page, open }) => {
+    await peer(page, TX, { [`/tx/${TX.txid}/hex`]: fundingTx({ value: 600000 }).hex });
+    await open('/rooms.html');
+    await verify(page, TX.txid, DRIP);
+    await expect(row(page, 'transaction')).toContainText('OFFER_TXID_INVALID');
+    expect(await states(page)).toMatchObject({ transaction: 'failed', disclosure: 'not run', covenant: 'not run', payout: 'not run', policy: 'not run' });
+  });
+
+  test('a disclosure is read by itself, with no request, and what is neither is refused', async ({ page, open }) => {
+    await open('/rooms.html');
+    await verify(page, TX.tapscript, DRIP);
+    await expect(page.locator('#diagStatus')).toHaveText('3 passed, 0 failed, 5 not run.');
+    await verify(page, 'not hex');
+    await expect(page.locator('#diagStatus')).toHaveText('Enter a transaction id or a disclosure in hex.');
+    await expect(page.locator('#diagRows [data-check]')).toHaveCount(0);
+  });
+
+  test('the relay\'s makers, quotes and locks are listed, by market', async ({ page, open }) => {
+    await open('/rooms.html');
+    await expect(page.locator('#diagMakers h3')).toHaveText('Makers (1)');
+    await expect(page.locator('#diagMakers .wrow')).toContainText('2 bps · takes USDC, BTC');
+    await expect(page.locator('#diagQuotes h3')).toHaveText('Quotes (24)');
+    await expect(page.locator('#diagQuotes .wrow')).toHaveCount(20);
+    await expect(page.locator('#diagLocks h3')).toHaveText('Bitcoin locks (1)');
+    await expect(page.locator('#diagLocks .wrow')).toContainText('2d' + '1c'.repeat(31) + ':1');
+    await page.locator('#diagMarket').selectOption('1');
+    await expect(page.locator('#diagQuotes h3')).toHaveText('Quotes (25)');
+    await expect(page.locator('#diagQuotes .wrow').first()).toContainText('ETH');
+  });
+
+  test('a crossing is checked by the relay, and one with a completed signature is not sent', async ({ page, open }) => {
+    const sent = [];
+    page.on('request', (r) => { if (r.method() === 'POST') sent.push([new URL(r.url()).pathname, r.postData()]); });
+    await open('/rooms.html');
+    await page.locator('#diagCross').fill('{"terms":{},"completed_a":[1]}');
+    await page.locator('#diagCrossRun').click();
+    await expect(page.locator('#diagCrossStatus')).toContainText('Leave the completed signature out.');
+    expect(sent).toEqual([]);
+    const text = '{"terms": {"EntryFunding": 123456789012345678901234567890}}';
+    await page.locator('#diagCross').fill(text);
+    await page.locator('#diagCrossRun').click();
+    await expect(page.locator('#diagCrossStatus')).toHaveText(`The two sides fit (locked). They sign ${'a1'.repeat(32)} and ${'b2'.repeat(32)}.`);
+    expect(sent).toEqual([[CROSS, text]]);
+  });
+
+  test.describe('on a relay that refuses or serves less', () => {
+    test.use({ relayAnswers: {
+      [CROSS]: [400, { code: 400, message: 'envelope is for another chain' }],
+      '/seqob/v1/perp/makers': [404, { code: 404, message: 'not found' }], '/seqob/v1/locks': [503, { code: 503, message: 'current relay view unavailable' }],
+      '/seqob/v1/perp/markets/0/quotes': [200, { market_id: 0, quotes: [] }],
+    } });
+    test('each part says what it got', async ({ page, open }) => {
+      await open('/rooms.html');
+      await expect(page.locator('#diagMakers')).toContainText('Not served by this relay.');
+      await expect(page.locator('#diagLocks')).toContainText('Unavailable right now.');
+      await expect(page.locator('#diagQuotes')).toContainText('None right now.');
+      await page.locator('#diagCross').fill('{"terms":{}}');
+      await page.locator('#diagCrossRun').click();
+      await expect(page.locator('#diagCrossStatus')).toHaveText('envelope is for another chain');
+    });
+  });
+
+  test.describe('390 pixels wide', () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    test('the panels stack and nothing scrolls sideways', async ({ page, open }) => {
+      await peer(page, TX);
+      await open('/rooms.html');
+      await expect(page.locator('#diagQuotes .wrow')).toHaveCount(20);
+      await verify(page, TX.txid, DRIP);
+      await expectNoSidewaysScroll(page);
+      const [a, b] = await page.locator('#diagnostics .room-panel').evaluateAll((all) => all.map((p) => p.getBoundingClientRect().toJSON()));
+      expect(b.top).toBeGreaterThanOrEqual(a.bottom);
+    });
+  });
+});

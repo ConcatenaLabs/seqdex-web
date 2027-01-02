@@ -21,6 +21,7 @@ import {
   collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed, toNumber,
 } from '../shared/perp-math.js';
 import { fetchFeeds, fetchBook, fetchCandles, fetchTrades, parseAccount } from '../shared/perp-feed.js';
+import { fetchMakers } from '../shared/perp-relay.js';
 import { marginAction, marginAssets, walletAtoms, planMargin } from '../shared/perp-account.js';
 import { fmtPrice } from './tickers-panel.js';
 import { subscribe, state, refresh } from './store.js';
@@ -196,6 +197,7 @@ export function mountPerpetuals(root, life) {
   // The wallet's account: `kind` is 'none', 'unserved', 'unread', 'unopened' or 'ready', and
   // `offer` what can be done about its margin ('open', 'adjust' or null).
   let acct = { kind: 'none', key: null, data: null, offer: null };
+  let makers = null;                     // who opens accounts now, read while one can be opened
   let reads = 0, feedReads = 0, acctReads = 0;
   let intervalKey = intervalOf(kept.get(INT_KEY, '1H')).key, chartType = kept.get(TYPE_KEY, 'candles') === 'line' ? 'line' : 'candles';
   let side = 'buy', type = 'market', leverage = 5, busy = false, blotterTab = 'positions';
@@ -362,7 +364,8 @@ export function mountPerpetuals(root, life) {
   const amountText = (v, m) => formatFixed(v, m.decimals, v >= 1000n * 10n ** BigInt(m.decimals) ? 0 : 4);
   function paintBook() {
     const bar = $('bookErrBar');
-    bar.hidden = !(feedError || bookError);
+    // Live quotes stand by themselves: a book that was read is shown, prices or not.
+    bar.hidden = !(bookError || (feedError && !books));
     if (!bar.hidden) bar.replaceChildren(el('span', null, 'Order book unavailable.'), button('t-btn', 'Retry', null, () => { refreshFeeds(); refreshMarket(); }));
     for (const id of ['asks', 'bids', 'spread']) $(id).textContent = '';
     if (!books) return;
@@ -447,6 +450,10 @@ export function mountPerpetuals(root, life) {
     acct = next;
     paintTicket(); paintBlotter();
     if (marginDialog) marginDialog.sync();
+    if (acct.offer === 'open') {
+      const live = await fetchMakers().catch(() => null);
+      if (life.alive && mine === acctReads) makers = live;
+    }
   }
 
   // ---- the order ticket ----
@@ -819,7 +826,7 @@ export function mountPerpetuals(root, life) {
     if (closeDialog || busy || !action) return;
     const opening = action === 'open', title = opening ? 'Open account' : 'Adjust margin';
     let direction = 'deposit';
-    const assets = () => marginAssets(settlementAssets(), acct.data);
+    const assets = () => marginAssets(settlementAssets(), acct.data, makers);
     const amount = field('marginAmount', opening ? 'Initial margin' : 'Amount', 'marginUnit', 'marginHave');
     const input = amount.querySelector('input');
     const pick = el('select'), pickField = el('label', 't-fld');

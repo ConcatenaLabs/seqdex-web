@@ -387,6 +387,24 @@ table.leaf-book tr.why td { text-align: left; }
 .field { display: grid; gap: 4px; margin: 0 0 10px; }
 .field input, .field select, .leaf-book input { background: var(--panel2); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font-size: 13px; }
 
+/* The diagnostics under the rooms (developer mode). */
+.diag { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; margin-top: 16px; }
+.diag h3 { font-size: 13px; margin: 14px 0 2px; }
+.diag .sub { overflow-wrap: anywhere; }
+.diag .wrow .sub { overflow-wrap: break-word; }
+.diag p.sub, .diag .field { margin-bottom: 10px; }
+.diag #diagRefresh { margin-bottom: 4px; }
+.diag #diagQuotes h3 { margin-top: 0; }
+.diag .field:has(select), .diag .field:has(textarea) { margin-top: 14px; }
+.diag textarea { width: 100%; min-height: 84px; resize: vertical; background: var(--panel2); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font: 12px var(--mono); }
+.diag textarea:focus { outline: none; border-color: var(--accent); }
+.diag .status { overflow-wrap: anywhere; }
+.diag-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.diag-pass .pill { border-color: var(--green); color: var(--green); }
+.diag-fail .pill { border-color: var(--red); color: var(--red); }
+.diag-skip .pill { border-color: var(--faint); color: var(--dim); }
+@media (max-width: 800px) { .diag { grid-template-columns: 1fr; } }
+
 /* Pairing a wallet on a phone: the code to scan, over the page. */
 .pair-modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
 .pair-card { background: var(--panel, #fff); color: inherit; border-radius: 12px; padding: 20px; max-width: 360px; width: 100%; display: flex; flex-direction: column; gap: 10px; }

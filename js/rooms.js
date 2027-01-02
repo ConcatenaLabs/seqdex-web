@@ -3,6 +3,7 @@ import { currentNetwork } from '../shared/meta.js';
 import { markets, pureLnMarkets } from '../shared/book.js';
 import { onEndpointsChange } from '../shared/endpoints.js';
 import * as P from '../shared/provider.js';
+import { diagnosticsPanel } from './diagnostics-panel.js';
 
 const acc = await initChrome('rooms.html');
 footer();
@@ -46,9 +47,11 @@ function poolTile(mode) {
   a.appendChild(el('p', null, 'The makers\u2019 pools of the on-chain book, each side at what its coin holds above its reserve, and every clearing round at its one price. Shown because your wallet is in developer mode.'));
   document.querySelector('.tiles').appendChild(a);
 }
+// What is drawn only in developer mode: the two tiles, and the diagnostics below them.
+function developerOnly(mode) { leafTile(mode); poolTile(mode); diagnosticsPanel(mode, document.querySelector('.tiles')); }
 P.onProvider(() => {
-  P.walletMode().then((m) => { leafTile(m); poolTile(m); }).catch(() => {});
-  P.onEvent('modeChanged', (d) => { leafTile(d && d.mode); poolTile(d && d.mode); });
+  P.walletMode().then(developerOnly).catch(() => {});
+  P.onEvent('modeChanged', (d) => developerOnly(d && d.mode));
 });
 
 // A tile's live line is built from nodes, never from markup: the numbers come
