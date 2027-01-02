@@ -356,6 +356,25 @@ function checkDisclosureForm(d) {
   }
 }
 
+// What the terms of any offer must be, whatever the relay's policy.
+function checkIntrinsicTerms(t) {
+  if (bytesEqual(t.assetA, t.assetB)) fail('SEQDEX1_TERMS', 'Terms have one asset on both sides');
+  if (t.rateNum === 0n || t.rateDen === 0n) fail('SEQDEX1_TERMS', `Terms have a rate of ${t.rateNum}/${t.rateDen}`);
+  // BID_NUM = 0 is an ask-only pool.
+  if (t.template === TEMPLATE_POOL && t.bidDen === 0n) fail('SEQDEX1_TERMS', `Terms have a bid of ${t.bidNum}/0`);
+  if (t.minLot === 0n) fail('SEQDEX1_TERMS', 'MIN_LOT is zero');
+}
+
+// A disclosure and its decoded terms, once its form and its terms hold by themselves. It judges
+// neither the payout script nor the fee, and sees no transaction.
+export function readDisclosure(disclosure) {
+  const d = normalizeDisclosure(disclosure);
+  checkDisclosureForm(d);
+  const terms = decodeTapData(d.template, d.tapData);
+  checkIntrinsicTerms(terms);
+  return { disclosure: d, terms };
+}
+
 export function encodeDisclosurePayload(disclosure) {
   const d = normalizeDisclosure(disclosure);
   checkDisclosureForm(d);
@@ -543,13 +562,8 @@ export function validateTapData(policy, templateId, rawTapData, {
     fail('SEQDEX1_INPUT', 'assetARequiresFee and assetBRequiresFee must be booleans');
   }
   const t = decodeTapData(templateId, rawTapData);
-  const pool = templateId === TEMPLATE_POOL;
-  if (bytesEqual(t.assetA, t.assetB)) fail('SEQDEX1_TERMS', 'Terms have one asset on both sides');
-  if (t.rateNum === 0n || t.rateDen === 0n) fail('SEQDEX1_TERMS', `Terms have a rate of ${t.rateNum}/${t.rateDen}`);
-  // BID_NUM = 0 is an ask-only pool.
-  if (pool && t.bidDen === 0n) fail('SEQDEX1_TERMS', `Terms have a bid of ${t.bidNum}/0`);
-  if (t.minLot === 0n) fail('SEQDEX1_TERMS', 'MIN_LOT is zero');
-  if (pool && (!assetARequiresFee || !assetBRequiresFee)) {
+  checkIntrinsicTerms(t);
+  if (templateId === TEMPLATE_POOL && (!assetARequiresFee || !assetBRequiresFee)) {
     fail('SEQDEX1_RESTRICTED_POOL', 'A pool cannot hold a restricted asset');
   }
   if (assetBRequiresFee) {
@@ -1025,21 +1039,26 @@ function readAnyTransaction(raw, witnesses) {
   // peg-in stack, then for each output its two proofs.
   const stacks = [];
   if (flag === 1) {
+    let held = 0;
+    const proof = () => { held += script().length; };
     const stack = () => {
       const items = [];
       for (let n = count(); n > 0; n--) items.push(script());
+      held += items.length;
       return items;
     };
     for (let i = 0; i < inputCount; i++) {
-      script();
-      script();
+      proof();
+      proof();
       stacks.push(stack());
       stack();
     }
     for (let i = 0; i < outputCount; i++) {
-      script();
-      script();
+      proof();
+      proof();
     }
+    // A node writes the flag only for a transaction that has a witness, and refuses it on any other.
+    if (held === 0) bad('a witness flag with no witness');
   }
   if (at !== b.length) bad(`${b.length - at} trailing bytes`);
   return { bytes: b, end, inputCount, outputs, stacks };
@@ -1194,28 +1213,34 @@ function checkTerms(policy, o, outputs) {
   const d = o.terms;
   if (bytesToHex(o.cmr) !== canonicalCmr(d.template)) fail('SEQDEX1_CMR', 'Unrecognized template CMR');
   const t = validateDisclosure(policy, d);
-  // A fill of MIN_LOT must also owe a fee atom at the minimum rate, even if the maker committed to a
-  // higher one. Both enabled directions are held to it.
-  const floor = feeFloor(policy);
+  verifyFundingOutput({ terms: d, poolBuy: o.poolBuy, minFeeBps: policy.minFeeBps }, outputs);
+  return t;
+}
+
+// A fill of MIN_LOT must owe a fee atom at the minimum rate, even if the maker committed to a higher
+// one. Both enabled directions are held to it. It takes the decoded terms and sees no transaction.
+export function checkMinimumLot(t, minFeeBps = DEFAULT_MIN_FEE_BPS) {
+  const floor = feeFloor({ minFeeBps });
   const minPayment = (BPS_DENOMINATOR + floor - 1n) / floor;
   if (ceilPrice(t.minLot, t.rateNum, t.rateDen) < minPayment || (t.bidNum > 0n && t.minLot < minPayment)) {
     fail('SEQDEX1_MIN_LOT', `A fill of MIN_LOT owes no fee at ${floor} bps`);
   }
-  verifyFundingOutput({ terms: d, poolBuy: o.poolBuy }, outputs);
-  return t;
 }
 
 // Checks that the outputs of a transaction are the covenant a disclosure describes, under its
-// template's published CMR, in the explicit assets it names and with enough in them to fill. It judges
-// neither the fee nor the payout script: validateDisclosure does.
-export function verifyFundingOutput({ terms: d, poolBuy = false }, outputs) {
-  const t = decodeTapData(d.template, d.tapData);
+// template's published CMR, in the explicit assets it names and with enough in them to fill. The
+// disclosure's own form and terms are checked first, whoever calls. It judges neither the fee the maker
+// committed to nor the payout script: validateDisclosure does. `minFeeBps` is the relay's minimum fee.
+export function verifyFundingOutput({ terms, poolBuy = false, minFeeBps = DEFAULT_MIN_FEE_BPS }, rawOutputs) {
+  const { disclosure: d, terms: t } = readDisclosure(terms);
+  const outputs = toList(rawOutputs, 'outputs');
+  checkMinimumLot(t, minFeeBps);
   if (d.vout >= outputs.length || (d.template === TEMPLATE_POOL && d.pairVout >= outputs.length)) {
     fail('TX_FUNDING', 'Missing funding output');
   }
   if (poolBuy && t.bidNum === 0n) fail('SEQDEX1_TERMS', 'Offer has no pool bid');
   const { scriptPubKey } = deriveCovenantOutput(canonicalCmr(d.template), d.tapData);
-  const matches = (out, asset) => out.asset != null && bytesEqual(out.asset, asset)
+  const matches = (out, asset) => out?.asset != null && bytesEqual(out.asset, asset)
     && out.value != null && out.value > 0n && !out.hasNonce && bytesEqual(out.script, scriptPubKey);
   const base = outputs[d.vout];
   if (!matches(base, t.assetA) || (!poolBuy && base.value < t.minLot)) {

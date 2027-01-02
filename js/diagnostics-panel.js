@@ -1,7 +1,7 @@
 // The diagnostics of the developer rooms (rooms.html), drawn only while the wallet says it is in
 // developer mode: what the light verifier makes of one funded offer (shared/seqdex1-diagnostics.js), and
-// what the live relay says of the perpetuals (shared/perp-relay.js). It asks the wallet for nothing and
-// moves nothing.
+// what the live relay says of the perpetuals (shared/perp-relay.js). It asks the wallet for nothing but
+// its mode and moves nothing.
 import { el } from '../shared/app.js';
 import { assetMeta, fmtAtoms, sanitizeText } from '../shared/meta.js';
 import { onEndpointsChange } from '../shared/endpoints.js';
@@ -79,7 +79,7 @@ function verifyPanel() {
   return p;
 }
 
-function relayPanel() {
+function relayPanel(readMode) {
   const p = panel('diagRelay', 'Perpetuals relay');
   const makers = box('diagMakers'), quotes = box('diagQuotes'), locks = box('diagLocks');
   const [pick, market] = field('diagMarket', 'Market', 'select');
@@ -106,8 +106,9 @@ function relayPanel() {
   };
   const readAll = () => {
     fill(makers, 'Makers', fetchMakers, (b, m) => {
+      // Anyone can register a ticker: only a verified one names an asset, with whose it is.
       const a = assetMeta(m.settleAsset);
-      const reserve = a.known ? `${fmtAtoms(m.reserve, a.precision)} ${a.ticker}` : `${m.reserve} atoms of ${short(m.settleAsset)}`;
+      const reserve = a.verified ? `${fmtAtoms(m.reserve, a.precision)} ${a.ticker} · ${a.domain || short(m.settleAsset)}` : `${m.reserve} atoms of ${short(m.settleAsset)}`;
       line(b, `Reserve ${reserve}`, `${m.feeBps} bps · takes ${m.collateral.join(', ')} · until ${when(m.expiresAt)} · ${short(m.maker)}`);
     });
     readQuotes();
@@ -120,6 +121,8 @@ function relayPanel() {
     send.disabled = true;
     status.say('Asking the relay…');
     try {
+      // The mode may have changed with nothing heard of it: then the panels go, and nothing is sent.
+      if (await readMode() !== 'developer' || !send.isConnected) { status.say('The wallet changed its mode. Nothing was sent.'); return; }
       const r = await checkCross(text.value);
       status.say(`The two sides fit (${r.state}). They sign ${r.digestA} and ${r.digestB}.`, 'ok');
     } catch (e) { status.say(sanitizeText(e.message, 240) || 'The relay did not answer.', 'err'); } finally { send.disabled = false; }
@@ -130,10 +133,11 @@ function relayPanel() {
 }
 
 let shown = null;                        // { node, read }, while the panels are on the page
-export function diagnosticsPanel(mode, after) {
+// `readMode` asks the wallet again which mode it is in.
+export function diagnosticsPanel(mode, after, readMode) {
   if (mode !== 'developer') { if (shown) shown.node.remove(); shown = null; return; }
   if (shown) return;
-  const relay = relayPanel(), node = el('div', 'diag');
+  const relay = relayPanel(readMode), node = el('div', 'diag');
   node.id = 'diagnostics';
   node.append(verifyPanel(), relay.node);
   after.after(node);

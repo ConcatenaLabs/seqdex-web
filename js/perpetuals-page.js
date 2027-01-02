@@ -18,10 +18,10 @@ import {
 import {
   E8, BPS, BTC_INIT_BPS, MIN_PLEDGE_SATS, RATIO_DECIMALS, RATIO_ONE, ceilDiv, roundHalfAway, btcRatio, btcRatioCandles,
   impliedBtcBook, portfolioHealth, positionPnl, hedgeSatoshis, applyFills, reducesPosition, reducesOnly, compositeFeeAtoms,
-  collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed, toNumber,
+  isCrossed, collarOf, slippageCap, quoteOrder, marginRateBps, sizeForMargin, formatFixed, plainFixed, toNumber,
 } from '../shared/perp-math.js';
 import { fetchFeeds, fetchBook, fetchCandles, fetchTrades, parseAccount } from '../shared/perp-feed.js';
-import { fetchMakers } from '../shared/perp-relay.js';
+import { fetchMakers, live as unexpired } from '../shared/perp-relay.js';
 import { marginAction, marginAssets, walletAtoms, planMargin } from '../shared/perp-account.js';
 import { fmtPrice } from './tickers-panel.js';
 import { subscribe, state, refresh } from './store.js';
@@ -192,7 +192,9 @@ export function mountPerpetuals(root, life) {
   buildPage(root);
   let cur = null;                        // { market, pricedIn }
   let feeds = null, feedError = false;
-  let books = null, bookError = false;   // { base, btc, shown }: `shown` is the book on the page
+  // { base, btc, shown, crossed }: `shown` is the book on the page. One put together from a bid above an
+  // ask is shown, and no order is counted from it.
+  let books = null, bookError = false;
   let candles = [], trades = { base: [], btc: [] };
   // The wallet's account: `kind` is 'none', 'unserved', 'unread', 'unopened' or 'ready', and
   // `offer` what can be done about its margin ('open', 'adjust' or null).
@@ -389,7 +391,7 @@ export function mountPerpetuals(root, life) {
     left.appendChild(el('span', 'l', g.price));
     if (asks.length && bids.length) {
       const gap = asks[0].price - bids[0].price;
-      right.textContent = `Spread ${percent(gap * 2n * BPS * 100n / (asks[0].price + bids[0].price), 4, 2)}`;
+      right.textContent = books.crossed ? 'Crossed book' : `Spread ${percent(gap * 2n * BPS * 100n / (asks[0].price + bids[0].price), 4, 2)}`;
     } else right.textContent = asks.length ? 'Asks only' : bids.length ? 'Bids only' : 'Empty book';
     $('spread').append(left, right);
   }
@@ -408,6 +410,17 @@ export function mountPerpetuals(root, life) {
   }
 
   // ---- reading ----
+  // Another relay's figures are not this one's: nothing read from the last one stays while it is asked.
+  function readAnew() {
+    feeds = null; feedError = false; makers = null;
+    clearMarket();
+    paintAll();
+    refreshFeeds(); refreshMarket(); refreshAccount();
+  }
+  function clearMarket() {
+    books = null; bookError = false; candles = []; trades = { base: [], btc: [] };
+    paintChart(); paintTrades();
+  }
   async function refreshFeeds() {
     const mine = ++feedReads;
     let next = null;
@@ -423,7 +436,10 @@ export function mountPerpetuals(root, life) {
     const both = (read) => Promise.all([read(market.id), cross ? read(BTC_MARKET) : null]);
     const live = () => life.alive && mine === reads;
     await Promise.all([
-      both(fetchBook).then(([base, btc]) => ({ base, btc, shown: cross ? impliedBtcBook(market.id, base, btc, { one: RATIO_ONE }) : base })).then(
+      both(fetchBook).then(([base, btc]) => ({
+        base, btc, crossed: isCrossed(base) || (cross && isCrossed(btc)),
+        shown: cross ? impliedBtcBook(market.id, base, btc, { one: RATIO_ONE, allowCrossed: true }) : base,
+      })).then(
         (b) => { if (live()) { books = b; bookError = false; } }, () => { if (live()) { books = null; bookError = true; } },
       ).then(() => { if (live()) { paintBook(); paintTicket(); } }),
       both((id) => fetchCandles(id, r.interval, limit)).then(([a, b]) => { if (live()) { candles = cross ? btcRatioCandles(a, b, { one: RATIO_ONE }) : a; paintChart('No trades yet'); } },
@@ -451,8 +467,11 @@ export function mountPerpetuals(root, life) {
     paintTicket(); paintBlotter();
     if (marginDialog) marginDialog.sync();
     if (acct.offer === 'open') {
-      const live = await fetchMakers().catch(() => null);
-      if (life.alive && mine === acctReads) makers = live;
+      const found = await fetchMakers().catch(() => null);
+      if (!life.alive || mine !== acctReads) return;
+      makers = found;
+      // One opened meanwhile lists their assets first too, and keeps what was picked in it.
+      if (marginDialog) marginDialog.sync();
     }
   }
 
@@ -490,7 +509,7 @@ export function mountPerpetuals(root, life) {
   function setType(t) {
     if (busy) return;
     type = t;
-    const own = books && (side === 'buy' ? books.shown.bids : books.shown.asks)[0];
+    const own = books && !books.crossed && (side === 'buy' ? books.shown.bids : books.shown.asks)[0];
     if (t === 'limit' && !$('fPrice').value && own) $('fPrice').value = plainFixed(own.price, inBtc() ? RATIO_DECIMALS : 8);
   }
 
@@ -503,6 +522,7 @@ export function mountPerpetuals(root, life) {
     const m = cur.market, f = feeds && feeds[m.id];
     if (typed == null && !$('fSize').value.trim()) return null;
     if (feedError || bookError) return { why: 'Prices are unavailable right now.' };
+    if (books && books.crossed) return { why: 'The order book is crossed: a bid is above an ask. Orders wait until it clears.' };
     if (!f || !books || (inBtc() && !btcMark())) return { why: 'Loading the order book…' };
     const buy = side === 'buy';
     const collar = !f.sessionOpen && !f.halted ? collarOf(f.mark, m.closedCollarBps) : null;
@@ -826,20 +846,21 @@ export function mountPerpetuals(root, life) {
     if (closeDialog || busy || !action) return;
     const opening = action === 'open', title = opening ? 'Open account' : 'Adjust margin';
     let direction = 'deposit';
-    const assets = () => marginAssets(settlementAssets(), acct.data, makers);
+    const assets = () => marginAssets(settlementAssets(), acct.data, makers && unexpired(makers));
     const amount = field('marginAmount', opening ? 'Initial margin' : 'Amount', 'marginUnit', 'marginHave');
     const input = amount.querySelector('input');
     const pick = el('select'), pickField = el('label', 't-fld');
     pick.id = pickField.htmlFor = 'marginAsset';
     const syncOptions = (init = false) => {
       const list = assets(), prev = pick.value;
-      const lost = !init && prev && !list.some((a) => a.id === prev);
+      // Nothing is picked for anyone: an asset that went leaves the choice open until one is made.
+      const lost = !init && !list.some((a) => a.id === prev);
       pick.textContent = '';
       if (lost) {
         const choose = el('option', null, 'Select asset');
         choose.value = '';
         pick.appendChild(choose);
-        input.value = '';
+        if (prev) input.value = '';
       }
       for (const a of list) { const o = el('option', null, a.domain ? `${a.ticker} · ${a.domain}` : a.ticker); o.value = a.id; pick.appendChild(o); }
       pick.disabled = !list.length;
@@ -970,11 +991,10 @@ export function mountPerpetuals(root, life) {
     $('pairName').replaceChildren(el('span', 't-base', cur.market.base), el('span', 't-slash', '/'), el('span', 'q', cur.pricedIn));
     $('pairAbout').textContent = `${cur.market.name} · ${cur.market.class}`;
     press($('pricedIn'), (b) => b.dataset.u === cur.pricedIn);
-    books = null; bookError = false; candles = []; trades = { base: [], btc: [] };
     for (const id of ['fSize', 'fPrice']) $(id).value = '';
     reduceBox.checked = false;
     status.clearIfSettled();
-    paintHeads(); paintChart(); paintTrades(); paintAll();
+    paintHeads(); clearMarket(); paintAll();
     refreshMarket();
   }
   const fromUrl = () => parseSymbol(new URLSearchParams(location.search).get('market')) || { market: MARKETS[BTC_MARKET], pricedIn: 'USD' };
@@ -982,7 +1002,7 @@ export function mountPerpetuals(root, life) {
   select(fromUrl());
   refreshFeeds();
   life.add(subscribe(() => refreshAccount()));
-  life.add(onEndpointsChange(() => { refreshFeeds(); refreshMarket(); }));
+  life.add(onEndpointsChange(readAnew));
   life.every(() => { refreshFeeds(); refreshMarket(); }, POLL_MS);
   return {
     onUrl() {

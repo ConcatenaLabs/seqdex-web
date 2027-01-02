@@ -44,6 +44,65 @@ test('quotes at one price are one level, and one that ran out is none', async ({
   await expect(page.locator('#asks .row')).toContainText('3');
 });
 
+// One maker's bid above another's ask: the levels are all there, and nothing is priced from them.
+test.describe('a quote above another maker\'s', () => {
+  test.use({ wallet: 'perps' });
+  const level = (usd, units) => ({ price: String(Math.round(usd * 1e8)), size: String(units * 1e8) });
+  for (const [unit, crossed] of [['USD', 1], ['BTC', 1], ['BTC', 0]]) {
+    test(`leaves the book in ${unit} shown with market ${crossed} crossed, and holds orders until it goes`, async ({ page, open }) => {
+      const path = `/seqob/v1/perp/markets/${crossed}/quotes`, at = crossed ? 3000 : 100000;
+      let bid = at * 1.01;
+      await page.route('**' + path, (route) => route.fulfill({ json: { market_id: crossed, quotes: perpQuotes(crossed, { bids: [level(at * 0.999, 50), level(bid, 1)], asks: [level(at * 1.001, 50)] }) } }));
+      await open('/perpetuals.html?market=ETH-' + unit);
+      await shown(page);
+      await expect(page.locator('#bids .row').first()).toBeAttached();
+      await expect(page.locator('#bookErrBar')).toBeHidden();
+      await expect(page.locator('#spread .s')).toHaveText('Crossed book');
+      for (const type of ['market', 'limit']) {
+        await page.locator('#type-' + type).click();
+        if (type === 'limit') { await expect(page.locator('#fPrice')).toHaveValue(''); await page.locator('#fPrice').fill(unit === 'BTC' ? '0.03' : '3000'); }
+        await page.locator('#fSize').fill('1');
+        await expect(page.locator('#fEstimate')).toContainText('The order book is crossed');
+        await expect(page.locator('#fGo')).toBeDisabled();
+      }
+      expect(await railWords(page)).toEqual([]);
+      await expectNoSidewaysScroll(page);
+      bid = at * 0.9995;
+      await page.locator('#intervalTabs button').first().click();
+      await expect(page.locator('#spread .s')).toHaveText(/^Spread \d/);
+      await page.locator('#type-market').click();
+      await expect(page.locator('#fGo')).toBeEnabled();
+      expect(await page.evaluate(() => window.perpRequests)).toEqual([]);
+    });
+  }
+});
+
+// Another relay is asked from scratch: nothing of the last one stays on the page meanwhile.
+test('a change of relay clears the last one\'s figures until the new one answers', async ({ page, open }) => {
+  const OTHER = 'https://other.example', cors = { 'access-control-allow-origin': '*' };
+  let go;
+  const held = new Promise((r) => { go = r; });
+  await page.route(OTHER + '/**', async (route) => {
+    await held;
+    const path = new URL(route.request().url()).pathname;
+    if (path === QUOTES) return route.fulfill({ headers: cors, json: { market_id: 1, quotes: perpQuotes(1, { bids: [{ price: 2e11, size: 1e8 }], asks: [{ price: 2.01e11, size: 1e8 }] }) } });
+    return route.fulfill({ headers: cors, json: {} });
+  });
+  await open(PAGE);
+  await shown(page);
+  await expect(page.locator('#lastPrice')).not.toHaveText('-');
+  await expect(page.locator('#trades .row').first()).toBeAttached();
+  await page.evaluate(async (relay) => { (await import('/shared/endpoints.js')).saveEndpointSettings({ relays: [relay] }); }, OTHER);
+  await expect(page.locator('#asks .row')).toHaveCount(0);
+  await expect(page.locator('#trades .row')).toHaveCount(0);
+  await expect(page.locator('#lastPrice')).toHaveText('-');
+  await expect(page.locator('#sessionBadge')).toHaveText('Waiting for prices');
+  go();
+  await expect(page.locator('#asks .row')).toHaveCount(1);
+  await expect(page.locator('#asks .row')).toContainText('2,010.00');
+  await expect(page.locator('#sessionBadge')).toHaveText('Prices unavailable');
+});
+
 test.describe('a relay that serves no quotes', () => {
   test.use({ relayAnswers: { [QUOTES]: NOT_FOUND } });
   test('is asked for its order book, which looks the same', async ({ page, open }) => {
@@ -153,5 +212,41 @@ test.describe('the wallet\'s hooks, with no account yet', () => {
     expect(await railWords(page)).toEqual([]);
     await page.locator('#marginGo').click();
     await expect.poll(() => page.evaluate(() => window.perpRequests)).toEqual([{ method: 'openPerpAccount', params: { asset: ID.USDCe, amount: '5000000' } }]);
+  });
+
+  test('a dialog opened before the makers are read takes their order, and keeps what was picked', async ({ page, open }) => {
+    await page.route('**/registry/index.minimal.json', (route) => route.fulfill({ json: entries }));
+    // Every read of the makers waits until it is answered: with an offer that has so many seconds left.
+    let waiting = [], done = false;
+    const answer = async (left) => { await expect.poll(() => waiting.length).toBeGreaterThan(0); waiting.splice(0).forEach((f) => f(left)); };
+    const makers = (left) => perpMakers.map((m) => ({ ...m, SettleAsset: Array(32).fill(0x91), ExpiresAt: m.ExpiresAt - 60 + left }));
+    await page.route('**/v1/perp/makers', async (route) => { const left = done ? 60 : await new Promise((f) => { waiting.push(f); }); await route.fulfill({ json: { makers: makers(left) } }); });
+    await open(PAGE);
+    await shown(page);
+    await expect.poll(() => waiting.length).toBeGreaterThan(0);
+    await page.locator('#marginBtn').click();
+    const options = page.locator('#marginAsset option'), registryOrder = ['USDC · circle.example', 'USDC.e · bridge.sequentia.io'];
+    await expect(options).toHaveText(registryOrder);
+    await page.locator('#marginAmount').fill('5');
+    await answer(60);
+    await expect(options).toHaveText([...registryOrder].reverse());
+    await expect(page.locator('#marginAsset')).toHaveValue(USDC);
+    await expect(page.locator('#marginAmount')).toHaveValue('5');
+    // An offer that has run out puts nothing first.
+    const again = () => page.evaluate(async () => { await (await import('/js/store.js')).refresh(); });
+    await again();
+    await answer(0);
+    await expect(options).toHaveText(registryOrder);
+    // An asset that goes is not replaced by another until the person picks one, however often this is read.
+    await page.evaluate(async (id) => { const m = await import('/shared/meta.js'); m.setRegistryForTest({ [id]: { ticker: 'USDC.e', precision: 6, domain: 'bridge.sequentia.io', verified: true } }); }, ID.USDCe);
+    for (let i = 0; i < 2; i++) {
+      await again();
+      await answer(60);
+      await expect(options).toHaveText(['Select asset', 'USDC.e · bridge.sequentia.io']);
+      await expect(page.locator('#marginAsset')).toHaveValue('');
+      await expect(page.locator('#marginGo')).toBeDisabled();
+    }
+    done = true;
+    waiting.forEach((f) => f(60));
   });
 });

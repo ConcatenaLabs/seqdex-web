@@ -1,7 +1,8 @@
 // What the perpetuals read: the relay's prices, books, candles and trades, and the account a
 // wallet keeps. Every amount and price arrives as a whole number in a string and is read as a
 // BigInt (units in shared/perp-math.js). What does not read as one is never guessed at: a market,
-// a level, a candle or a trade is left out, and a crossed book or an account is refused whole.
+// a level, a candle or a trade is left out, and a crossed order book or an account is refused whole.
+// Quotes are several makers' own, so a book of them may be crossed (bookOfQuotes, perp-relay.js).
 //
 //   GET /seqob/v1/perp/markets                       { markets: [{ market_id, mark, twap60, funding, funding_rate_e8,
 //                                                      open_24h, high_24h, low_24h, volume_usd_24h, session_open, halted }] }
@@ -53,8 +54,9 @@ export async function fetchFeeds() {
   if (!Object.keys(feeds).length) throw new Error('no market has a price');
   return feeds;
 }
-// The live quotes, or the order book of a relay that serves no quotes, such as a demo's. Only a relay
-// without them is asked for the other: an empty book is an answer, and so is a view it calls out of date.
+// The live quotes, or the order book of a relay that serves no quotes, such as a demo's. That one is
+// read only when every relay asked has none: an empty book is an answer, and so is a view a relay calls
+// out of date, whatever the next relay lacks.
 export async function fetchBook(id) {
   let quotes;
   try { quotes = await fetchQuotes(id); } catch (e) {

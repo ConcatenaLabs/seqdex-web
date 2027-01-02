@@ -1,7 +1,7 @@
 // The diagnostics of the developer rooms: what the light verifier makes of a funded SEQDEX1 offer, and
 // what the live relay serves. They are drawn only while the wallet is in developer mode.
 import { test, expect, expectDarkChassis, expectNoSidewaysScroll } from '../support/harness.mjs';
-import { wallet as holdings } from '../support/fixtures.mjs';
+import { perpQuotes, registry, wallet as holdings } from '../support/fixtures.mjs';
 import { DRIP, fundingTx } from '../support/funding.mjs';
 
 const TX = fundingTx();
@@ -123,11 +123,110 @@ test.describe('wallet in developer mode', () => {
     await page.locator('#diagCrossRun').click();
     await expect(page.locator('#diagCrossStatus')).toContainText('Leave the completed signature out.');
     expect(sent).toEqual([]);
-    const text = '{"terms": {"EntryFunding": 123456789012345678901234567890}}';
+    await page.locator('#diagCross').fill('{"terms":{},"note":"x"}');
+    await page.locator('#diagCrossRun').click();
+    await expect(page.locator('#diagCrossStatus')).toHaveText('A crossing has no field note.');
+    expect(sent).toEqual([]);
+    const text = '{"terms": {"A": {"Prev": {"Positions": [{"EntryFunding": 123456789012345678901234567890}]}}}}';
     await page.locator('#diagCross').fill(text);
     await page.locator('#diagCrossRun').click();
     await expect(page.locator('#diagCrossStatus')).toHaveText(`The two sides fit (locked). They sign ${'a1'.repeat(32)} and ${'b2'.repeat(32)}.`);
     expect(sent).toEqual([[CROSS, text]]);
+  });
+
+  // The site's own wallet door, as the connect menu uses it.
+  const door = (page, method, ...args) => page.evaluate(async ([m, a]) => { await (await import('/shared/provider.js'))[m](...a); }, [method, args]);
+  const tell = (page, mode) => page.evaluate((m) => window.handlers.modeChanged.forEach((f) => f({ mode: m })), mode);
+  const withEvents = (page) => page.addInitScript(() => { window.handlers = {}; window.sequentia.on = (name, f) => { (window.handlers[name] ||= []).push(f); }; });
+  const drawn = async (page, yes) => {
+    await expect(page.locator('#diagnostics')).toHaveCount(yes ? 1 : 0);
+    await expect(page.locator('.tile')).toHaveCount(yes ? 6 : 4);
+  };
+
+  for (const [first, then] of [['developer', 'user'], ['user', 'developer']]) {
+    test(`a first answer of "${first}" that comes after a change to "${then}" is dropped`, async ({ page, open }) => {
+      await withEvents(page);
+      await page.addInitScript((mode) => {
+        const ask = window.sequentia.request;
+        const held = [];
+        window.answerModes = () => { const n = held.length; held.splice(0).forEach((f) => f({ mode })); return n; };
+        window.sequentia.request = (r) => (r.method === 'getWalletMode' ? new Promise((done) => { held.push(done); }) : ask(r));
+      }, first);
+      await open('/rooms.html');
+      // The page's own listener is the last one in: the one before it is the navigation's.
+      await expect.poll(() => page.evaluate(() => (window.handlers.modeChanged || []).length)).toBe(2);
+      await tell(page, then);
+      await drawn(page, then === 'developer');
+      expect(await page.evaluate(() => window.answerModes())).toBeGreaterThan(0);
+      await page.evaluate(() => new Promise((r) => { setTimeout(r, 50); }));
+      await drawn(page, then === 'developer');
+    });
+  }
+
+  test('a crossing is not sent by a wallet that left the mode unheard', async ({ page, open }) => {
+    const sent = [];
+    page.on('request', (r) => { if (r.method() === 'POST') sent.push(r.url()); });
+    await open('/rooms.html');
+    await page.locator('#diagCross').fill('{"terms":{}}');
+    await page.evaluate(() => { window.walletAnswers.getWalletMode = { mode: 'user' }; });
+    await page.locator('#diagCrossRun').click();
+    await drawn(page, false);
+    await page.waitForLoadState('networkidle');
+    expect(sent).toEqual([]);
+  });
+
+  test('a disconnect and another wallet take the panels away, and the wallet brings them back', async ({ page, open }) => {
+    await withEvents(page);
+    await open('/rooms.html');
+    await drawn(page, true);
+    await door(page, 'disconnect');
+    await drawn(page, false);
+    // Nothing the wallet says counts while the site is disconnected from it.
+    await tell(page, 'developer');
+    await drawn(page, false);
+    await door(page, 'choose', 'extension');
+    await drawn(page, true);
+    // A wallet that is not there says nothing of its mode.
+    await door(page, 'choose', 'webwallet');
+    await drawn(page, false);
+    await tell(page, 'developer');
+    await drawn(page, false);
+    await door(page, 'choose', 'extension');
+    await drawn(page, true);
+    await page.evaluate(() => localStorage.setItem('seqdex.connector', 'none'));
+    await page.reload();
+    await expect(page.locator('#liveChain')).toContainText('resting orders');
+    await drawn(page, false);
+  });
+
+  test('a maker\'s asset goes by its ticker only when it is verified, and then with its issuer', async ({ page, open }) => {
+    const asset = 'bb'.repeat(32);
+    for (const [entry, says, not] of [
+      [['squat.example', 'USDC', 'Dollar', 6, false, false], 'atoms of bbbbbbbbbbbbbbbb…', 'USDC'],
+      [['circle.example', 'USDC', 'Dollar', 6, true, false], 'Reserve 250000 USDC · circle.example', 'atoms'],
+    ]) {
+      await page.route('**/registry/index.minimal.json', (route) => route.fulfill({ json: { ...registry, [asset]: entry } }));
+      await open('/rooms.html');
+      const reserve = page.locator('#diagMakers .wrow .sub');
+      await expect(reserve).toContainText(says);
+      await expect(reserve).not.toContainText(not);
+    }
+  });
+
+  test('a price longer than a number holds is listed to its last digit', async ({ page, open }) => {
+    const body = JSON.stringify({ market_id: 1, quotes: perpQuotes(1, { bids: [{ price: 1, size: 1e8 }], asks: [] }) }).replace('"PriceE8":1,', '"PriceE8":9007199254740993,');
+    await page.route('**/v1/perp/markets/1/quotes', (route) => route.fulfill({ contentType: 'application/json', body }));
+    await open('/rooms.html');
+    await page.locator('#diagMarket').selectOption('1');
+    await expect(page.locator('#diagQuotes .wrow').first()).toContainText('$90,071,992.54740993');
+  });
+
+  test('an offer in no block yet is read, and counts for nothing', async ({ page, open }) => {
+    await peer(page, TX, { [`/tx/${TX.txid}/status`]: { confirmed: false } });
+    await open('/rooms.html');
+    await verify(page, TX.txid, DRIP);
+    expect(await states(page)).toMatchObject({ inclusion: 'failed', transaction: 'passed', disclosure: 'not run', covenant: 'not run', payout: 'not run', policy: 'not run' });
+    await expect(row(page, 'disclosure')).toContainText('Not counted, as its transaction is not shown to be in a block.');
   });
 
   test.describe('on a relay that refuses or serves less', () => {

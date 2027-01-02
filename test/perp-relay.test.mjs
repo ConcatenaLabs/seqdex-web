@@ -4,9 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  bookOfQuotes, checkCross, fetchLocks, fetchMakers, fetchQuotes, parseCross, parseLocks, parseMakers, parseQuotes,
+  bookOfQuotes, checkCross, fetchLocks, fetchMakers, fetchQuotes, live, parseCross, parseExact, parseLocks, parseMakers, parseQuotes,
 } from '../shared/perp-relay.js';
 import { fetchBook } from '../shared/perp-feed.js';
+import { RATIO_ONE, impliedBtcBook, isCrossed, quoteOrder } from '../shared/perp-math.js';
 
 const LIVE = JSON.parse(readFileSync(new URL('./vectors/perp-relay.json', import.meta.url), 'utf8'));
 const copy = (v) => structuredClone(v);
@@ -70,7 +71,7 @@ test('an entry that does not read is left out, and the others stay', () => {
     assert.equal(parseQuotes(j, 1).length, 3, `${key}: ${JSON.stringify(value)}`);
   }
   const breaks = (wire, key, parse, name, value) => { const j = copy(wire); j[key].push({ ...j[key][0], [name]: value }); return parse(j).length; };
-  for (const [name, value] of [['SettleAsset', Array(32).fill(0)], ['ReserveAtoms', 0], ['Collateral', 0], ['Collateral', 16], ['FeeBPS', -1], ['Maker', null]]) assert.equal(breaks(LIVE.makers, 'makers', parseMakers, name, value), 1, name);
+  for (const [name, value] of [['SettleAsset', Array(32).fill(0)], ['ReserveAtoms', 0], ['ReserveAtoms', '40000000000000001'], ['LiqBondAtoms', 99_999_999], ['LiqBondAtoms', 1e15 + 1], ['FeeBPS', 1], ['FeeBPS', 10_001], ['Collateral', 0], ['Collateral', 16], ['FeeBPS', -1], ['Maker', null]]) assert.equal(breaks(LIVE.makers, 'makers', parseMakers, name, value), 1, name);
   for (const [name, value] of [['Bitcoin', null], ['Bitcoin', { TxID: Array(32).fill(1), Vout: 0xffffffff }], ['LockScript', Array(33).fill(1)], ['Deadline', 500_000_000]]) assert.equal(breaks(LIVE.locks, 'locks', parseLocks, name, value), 1, name);
 });
 test('a state number too long to read exactly does not cost the quote, whose price is not touched by it', () => {
@@ -86,15 +87,83 @@ test('an answer that is not a list, or is of another market, is refused whole', 
   const j = copy(LIVE.quotes); j.market_id = 0; for (const q of j.quotes) q.MarketID = 0;
   assert.deepEqual(parseQuotes(j, 0).map((q) => q.pricedIn), ['USD', 'USD', 'USD']);
 });
-test('a crossed book is refused, and a level never holds more than a size may be', () => {
+test('a level never holds more than a size may be, and best prices that meet are not crossed', () => {
   const q = (side, price, size = 1n) => ({ pricedIn: 'USD', side, price, size, expiresAt: 10 });
-  assert.throws(() => bookOfQuotes([q('bid', 101n), q('ask', 100n)], 1), /crossed/);
+  assert.equal(isCrossed(bookOfQuotes([q('bid', 100n), q('ask', 100n)], 1)), false);
   assert.deepEqual(bookOfQuotes([q('bid', 99n), q('bid', 100n), q('ask', 102n), q('ask', 100n)], 1), { bids: [{ price: 100n, size: 1n }, { price: 99n, size: 1n }], asks: [{ price: 100n, size: 1n }, { price: 102n, size: 1n }] });
   assert.equal(bookOfQuotes([q('bid', 1n, 10n ** 16n), q('bid', 1n, 5n)], 1).bids[0].size, 10n ** 16n);
 });
 
+test('one quote above another maker\'s ask costs no level, and nothing is priced until it goes', () => {
+  const usd = (n) => BigInt(n) * 10n ** 8n, unit = 10n ** 8n;
+  const q = (side, price, expiresAt = 100) => ({ pricedIn: 'USD', side, price: usd(price), size: unit, expiresAt });
+  const quotes = [q('bid', 2998), q('bid', 2999), q('ask', 3001), q('ask', 3002), q('bid', 3010, 5)];
+  const crossed = bookOfQuotes(quotes, 1), sound = bookOfQuotes(quotes, 5);
+  assert.deepEqual([crossed.bids.map((l) => l.price), crossed.asks.map((l) => l.price)], [[usd(3010), usd(2999), usd(2998)], [usd(3001), usd(3002)]]);
+  assert.deepEqual([isCrossed(crossed), isCrossed(sound), isCrossed({ bids: [], asks: crossed.asks })], [true, false, false]);
+  const order = (base, over = {}, btc = null) => quoteOrder({ marketId: 1, pricedIn: btc ? 'BTC' : 'USD', side: 'buy', size: unit, books: { base, btc }, ...over });
+  for (const side of ['buy', 'sell']) {
+    assert.throws(() => order(crossed, { side }), /crossed/);
+    assert.throws(() => order(crossed, { side, limit: RATIO_ONE / 20n }, sound), /crossed/);
+    assert.throws(() => order(sound, { side, limit: RATIO_ONE / 20n }, crossed), /crossed/);
+    assert.ok(order(sound, { side }));
+  }
+  // A book in BTC can be shown from it, and is refused to whoever does not ask for that.
+  assert.throws(() => impliedBtcBook(1, crossed, sound), /crossed/);
+  const shown = impliedBtcBook(1, crossed, sound, { one: RATIO_ONE, allowCrossed: true });
+  assert.deepEqual([shown.bids[0].basePrice, shown.asks[0].basePrice], [usd(3010), usd(3001)]);
+  assert.throws(() => impliedBtcBook(1, { bids: [...sound.bids].reverse(), asks: [] }, sound, { allowCrossed: true }), /not sorted/);
+});
+
+// ---- long numbers ----
+test('numbers past 2^53 are read from the text to the last digit', async () => {
+  assert.deepEqual(parseExact('{"a":9007199254740993,"b":-9007199254740993,"c":123456789012345,"d":1.2345678901234567,"e":1234567890123456e2,"f":[40000000000000000, true,null]}'),
+    { a: '9007199254740993', b: '-9007199254740993', c: 123456789012345, d: 1.2345678901234567, e: 1234567890123456e2, f: ['40000000000000000', true, null] });
+  // Digits in a text or a name stay there, whatever its escapes.
+  for (const j of [{ 'x\\"9007199254740993': '9007199254740993' }, { a: '\\', b: ':9007199254740993,"c":1' }, { 9007199254740993n: 1 }]) assert.deepEqual(parseExact(JSON.stringify(j)), j);
+  for (const text of ['', '{9007199254740993:1}', '[00009007199254740993]', '[9007199254740993', '[9007199254740993 1]']) assert.throws(() => parseExact(text), SyntaxError, text);
+  assert.equal(parseExact(JSON.stringify(['a'.repeat(3e6), 1]).replace('1]', '9007199254740993]'))[1], '9007199254740993');
+
+  const with_ = (wire, ...swaps) => swaps.reduce((t, [a, b]) => { assert.ok(t.includes(a), a); return t.replace(a, b); }, JSON.stringify(wire));
+  const text = (body) => [200, body];
+  const { fetchFn } = relay({
+    '/seqob/v1/perp/makers': text(with_(LIVE.makers, ['"ReserveAtoms":1000', '"ReserveAtoms":39999999999999999'], [`"ExpiresAt":${LIVE.now + 60}`, '"ExpiresAt":4000000000'])),
+    '/seqob/v1/perp/markets/1/quotes': text(with_(LIVE.quotes, ['"PriceE8":299900000000', '"PriceE8":9007199254740993'], ['"SizeAtoms":100', '"SizeAtoms":9999999999999999'])),
+  });
+  assert.equal((await fetchMakers({ endpoints, fetchFn }))[0].reserve, 39999999999999999n);
+  const [q] = await fetchQuotes(1, { endpoints, fetchFn });
+  assert.deepEqual([q.price, q.size], [9007199254740993n, 9999999999999999n]);
+  const most = copy(LIVE.makers); Object.assign(most.makers[0], { ReserveAtoms: '40000000000000000', LiqBondAtoms: 1e15 });
+  assert.deepEqual([parseMakers(most)[0].reserve, parseMakers(most)[0].liquidationBond], [4n * 10n ** 16n, 10n ** 15n]);
+});
+
+// ---- entries that ran out, and entries given twice ----
+test('an offer that ran out is none', async (t) => {
+  const two = copy(LIVE.makers); two.makers.push({ ...two.makers[0], ExpiresAt: LIVE.now });
+  const { fetchFn } = relay({ '/seqob/v1/perp/makers': [200, two] });
+  t.mock.method(Date, 'now', () => LIVE.now * 1000);
+  assert.deepEqual((await fetchMakers({ endpoints, fetchFn })).map((m) => m.expiresAt), [LIVE.now + 60]);
+  assert.deepEqual(live([{ expiresAt: 9 }, { expiresAt: 10 }, { expiresAt: 11 }], 10), [{ expiresAt: 11 }]);
+});
+test('a quote given twice counts once, in the state it was made against last', () => {
+  const j = copy(LIVE.quotes), [first] = j.quotes;
+  const again = (over) => ({ ...first, ...over });
+  j.quotes.push(again({}), again({ StateSeqHint: 9, SizeAtoms: 7 }), again({ StateSeqHint: 3, SizeAtoms: 8 }), again({ StateSeqHint: null, SizeAtoms: 9 }));
+  assert.equal(parseQuotes(j, 1).length, LIVE.quotes.quotes.length);
+  assert.equal(parseQuotes(j, 1)[0].size, 7n);
+  // The latest one is the quote even when it has run out.
+  j.quotes.push(again({ StateSeqHint: 10, ExpiresAt: 1 }));
+  assert.equal(bookOfQuotes(parseQuotes(j, 1), LIVE.now).bids[0].size, 100n);
+  // The same id of another maker, or in BTC, is another quote, as the relay keeps them.
+  for (const over of [{ Maker: Array(32).fill(0x77) }, { PricedInBTC: true }]) {
+    const k = copy(LIVE.quotes); k.quotes.push({ ...first, ...over });
+    assert.equal(parseQuotes(k, 1).length, LIVE.quotes.quotes.length + 1);
+  }
+});
+
 // ---- the requests ----
-test('each read asks its path, and the next relay when one fails', async () => {
+test('each read asks its path, and the next relay when one fails', async (t) => {
+  t.mock.method(Date, 'now', () => LIVE.now * 1000);
   const { asked, fetchFn } = relay({
     'https://one.example/seqob/v1/perp/makers': new Error('down'), 'https://two.example/seqob/v1/perp/makers': [200, LIVE.makers],
     '/seqob/v1/perp/markets/1/quotes': [200, LIVE.quotes], '/seqob/v1/locks': [200, LIVE.locks],
@@ -106,10 +175,10 @@ test('each read asks its path, and the next relay when one fails', async () => {
 });
 
 // The page's book, from whatever the relay serves.
-async function bookFrom(t, table) {
+async function bookFrom(t, table, relays = ['https://one.example']) {
   const r = relay(table), now = Date.now;
   t.mock.method(globalThis, 'fetch', r.fetchFn);
-  globalThis.SEQ_ENDPOINTS = { relays: ['https://one.example'] };
+  globalThis.SEQ_ENDPOINTS = { relays };
   Date.now = () => LIVE.now * 1000;
   try { return { book: await fetchBook(1), asked: r.asked.map((a) => new URL(a.url).pathname) }; } finally { Date.now = now; delete globalThis.SEQ_ENDPOINTS; t.mock.restoreAll(); }
 }
@@ -131,6 +200,15 @@ test('an empty live book stays empty, and a failed one is not covered up', async
   for (const live of [[503, { code: 503, message: 'current relay view unavailable' }], [429, {}], [200, {}], new Error('down')]) {
     await assert.rejects(bookFrom(t, { [QUOTES]: live, [DEMO]: demo }), undefined, JSON.stringify(live));
   }
+});
+
+test('a relay without quotes does not speak for one that is down', async (t) => {
+  const two = ['https://one.example', 'https://two.example'];
+  for (const down of [[503, {}], [429, {}], new Error('down')]) for (const at of two) {
+    await assert.rejects(bookFrom(t, { [at + QUOTES]: down, [DEMO]: demo }, two), (e) => e.status !== 404, `${at} ${down}`);
+  }
+  const { book, asked } = await bookFrom(t, { [DEMO]: demo }, two);
+  assert.deepEqual([book.bids.length, asked], [1, [QUOTES, QUOTES, DEMO]]);
 });
 
 // ---- checking a crossing ----
@@ -165,4 +243,63 @@ test('a refusal is the relay\'s answer, and only a relay that cannot judge is pa
     assert.equal((await checkCross('{"terms":{}}', { endpoints, fetchFn: r.fetchFn })).state, 'locked');
     assert.equal(r.asked.length, 2);
   }
+});
+test('only the fields of an unsigned crossing are sent', async () => {
+  const whole = JSON.parse(LIVE.cross.request);
+  const changed = (edit) => { const j = copy(whole); edit(j); return JSON.stringify(j); };
+  const leg = (edit) => changed((j) => edit(j.terms.A));
+  const refused = [
+    ['a completed signature in the terms', changed((j) => { j.terms.completed_a = Array(64).fill(1); }), /completed signature/],
+    ['one of the other side', changed((j) => { j.Completed_B = Array(64).fill(1); }), /completed signature/],
+    ['a secret', changed((j) => { j.secret = '00'; }), /no field secret/],
+    ['a secret in a leg', leg((a) => { a.Secret = 1; }), /no field Secret/],
+    ['a name in another case', changed((j) => { j.Terms = j.terms; }), /no field Terms/],
+    ['a name every object has', LIVE.cross.request.replace('{', '{"constructor":1,'), /no field constructor/],
+    ['one adaptor signature', changed((j) => { delete j.adaptor_b; }), /both adaptor signatures or neither/],
+    ['an adaptor signature that is null', changed((j) => { j.adaptor_a = null; }), /adaptor_a/],
+    ['a signature of 64 bytes as an adaptor one', changed((j) => { j.adaptor_a.pop(); }), /adaptor_a/],
+    ['a byte past 255', changed((j) => { j.adaptor_a[0] = 256; }), /adaptor_a/],
+    ['a long point', changed((j) => { j.terms.Point.push(1); }), /Point/],
+    ['a key as text', leg((a) => { a.Signer = 'ab'; }), /Signer/],
+    ['a fraction', LIVE.cross.request.replace('"SettleScale":100', '"SettleScale":1e2'), /SettleScale/],
+    ['a list as a number', leg((a) => { a.Step.Fills = 1; }), /Fills/],
+    ['no terms', '{}', /no terms/],
+    // The first of two is gone once parsed, but not from what would be sent.
+    ['terms twice', `{"terms":{"Signer":[1]},${LIVE.cross.request.slice(1)}`, /no field Signer/],
+    ['a good field twice', LIVE.cross.request.replace('"terms":{', '"terms":{"MarketID":1,'), /MarketID twice/],
+  ];
+  for (const [name, text, why] of refused) {
+    const { asked, fetchFn } = relay({ [CROSS]: [200, LIVE.cross.answer] });
+    JSON.parse(text);
+    await assert.rejects(checkCross(text, { endpoints, fetchFn }), why, name);
+    assert.deepEqual(asked, [], name);
+  }
+  // What the relay takes goes through as it is, its spaces and long numbers included.
+  const spaced = JSON.stringify(whole, null, 2).replace('"Epoch": 1', '"Epoch": 18446744073709551615').replace('"ClearingScript": ""', '"ClearingScript": "\\u0051\\"{,"');
+  for (const text of [spaced, changed((j) => { delete j.adaptor_a; delete j.adaptor_b; })]) {
+    const { asked, fetchFn } = relay({ [CROSS]: [200, LIVE.cross.answer] });
+    await checkCross(text, { endpoints, fetchFn });
+    assert.deepEqual(asked.map((a) => a.body), [text]);
+  }
+});
+test('a crossing goes to sound addresses, past an answer that is none, once when too large, and says it cleanly', async () => {
+  const ask = (table, relays = endpoints.relays) => { const r = relay(table); return { r, done: checkCross('{"terms":{}}', { endpoints: { relays }, fetchFn: r.fetchFn }) }; };
+  const one = 'https://one.example' + CROSS, two = 'https://two.example' + CROSS, good = [200, LIVE.cross.answer];
+  const bad = ask({ [CROSS]: good }, ['http://plain.example', 'https://user:pass@one.example', 'https://two.example']);
+  assert.equal((await bad.done).state, 'locked');
+  assert.deepEqual(bad.r.asked.map((a) => a.url), [two]);
+  await assert.rejects(ask({}, ['http://plain.example']).done, /Invalid endpoint URL/);
+  for (const odd of [[200, { state: 'done' }], [200, 'hello'], [200, 'null']]) {
+    const { r, done } = ask({ [one]: odd, [two]: good });
+    assert.equal((await done).state, 'locked', JSON.stringify(odd));
+    assert.equal(r.asked.length, 2);
+  }
+  await assert.rejects(ask({ [CROSS]: [200, {}] }).done, /HTTP 200, and not with a crossing/);
+  for (const body of [{ code: 413, message: 'request too large' }, '<html>413</html>']) {
+    const { r, done } = ask({ [one]: [413, body], [two]: good });
+    await assert.rejects(done, (e) => e.status === 413);
+    assert.equal(r.asked.length, 1);
+  }
+  await assert.rejects(ask({ [CROSS]: [400, { message: 'no\u202e\u0007 such\u200b leg' + 'x'.repeat(300) }] }).done, (e) => e.message.startsWith('no such legx') && e.message.length === 200);
+  await assert.rejects(ask({ [CROSS]: [409, { message: { a: 1 } }] }).done, /^Error: HTTP 409$/);
 });

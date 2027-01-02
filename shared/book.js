@@ -43,9 +43,10 @@ export const MOUNTS = Object.freeze({
 export async function relayGetJSON(mount, subPath, {
   endpoints = resolveEndpoints(),
   fetchFn = globalThis.fetch,
+  parse,
 } = {}) {
   const bases = mountUrls(mount, endpoints);
-  return await fetchJsonFromEndpoints(bases, subPath, { cache: 'no-store' }, fetchFn);
+  return await fetchJsonFromEndpoints(bases, subPath, { cache: 'no-store' }, fetchFn, { parse });
 }
 
 export async function markets(mount, opts) {
@@ -290,7 +291,7 @@ export function shouldVerifyBeforeSwap(endpoints = resolveEndpoints()) {
   return endpoints.verifyBeforeSwap !== false;
 }
 
-function resolveQuorumPolicy(endpoints, requireFullQuorum = undefined) {
+export function resolveQuorumPolicy(endpoints, requireFullQuorum = undefined) {
   const seqUrls = endpoints.sequentiaEsplora || [];
   const btcUrls = endpoints.bitcoinEsplora || [];
   const localSeq = Boolean(

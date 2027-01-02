@@ -48,11 +48,28 @@ function poolTile(mode) {
   document.querySelector('.tiles').appendChild(a);
 }
 // What is drawn only in developer mode: the two tiles, and the diagnostics below them.
-function developerOnly(mode) { leafTile(mode); poolTile(mode); diagnosticsPanel(mode, document.querySelector('.tiles')); }
-P.onProvider(() => {
-  P.walletMode().then(developerOnly).catch(() => {});
-  P.onEvent('modeChanged', (d) => developerOnly(d && d.mode));
-});
+function developerOnly(mode) { leafTile(mode); poolTile(mode); diagnosticsPanel(mode, document.querySelector('.tiles'), readMode); }
+// The mode last heard of. What is heard later stands: an answer that comes after a newer event, another
+// wallet or a disconnect is dropped. A site that was disconnected is in no mode.
+let mode = null, heard = 0;
+function setMode(next) {
+  heard++;
+  mode = P.isDisconnected() ? null : next || null;
+  developerOnly(mode);
+}
+async function readMode() {
+  if (P.isDisconnected()) { setMode(null); return mode; }
+  const mine = ++heard, next = await P.walletMode();
+  if (mine === heard) setMode(next);
+  return next === mode ? mode : null;
+}
+function followMode() {
+  P.onEvent('modeChanged', (d) => setMode(d && d.mode));
+  readMode();
+}
+P.onProvider(followMode);
+P.onChoose(() => { setMode(null); P.onProvider(followMode); });
+P.onAccountChange(() => readMode());
 
 // A tile's live line is built from nodes, never from markup: the numbers come
 // from the relay and the wallet, and nothing fetched is ever concatenated

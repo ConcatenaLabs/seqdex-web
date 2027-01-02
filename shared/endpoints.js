@@ -690,45 +690,49 @@ export async function fetchFromEndpoints(
 
 // Fetches and parses JSON across `endpoints`, validating Content-Type and JSON syntax
 // inside the failover loop so an HTTP 200 HTML gateway/error page fails over cleanly.
+// The error thrown has `status` 404 only when every endpoint asked answered 404: one that is down
+// or overloaded may well serve the path, and a 404 from the next one does not speak for it.
+// `parse` reads a response's body.
 export async function fetchJsonFromEndpoints(
   endpoints,
   subPath = '',
   init = { cache: 'no-store' },
   fetchFn = globalThis.fetch,
-  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {},
+  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, parse = (resp) => resp.json() } = {},
 ) {
   const list = Array.isArray(endpoints) ? endpoints : [];
   if (!list.length) throw new Error('No valid endpoint configured');
-  let lastErr = null;
+  let invalid = null, missing = null, failed = null;
   for (const base of list) {
     const valid = validateEndpointUrl(base);
     if (!valid) {
-      lastErr = new Error('Invalid endpoint URL');
+      invalid = new Error('Invalid endpoint URL');
       continue;
     }
     const url = subPath ? (valid + (subPath.startsWith('/') ? subPath : '/' + subPath)) : valid;
     try {
       const resp = await fetchFn(url, withTimeoutSignal(init, timeoutMs));
       if (!resp.ok) {
-        lastErr = Object.assign(new Error('HTTP ' + resp.status), { status: resp.status });
+        const e = Object.assign(new Error('HTTP ' + resp.status), { status: resp.status });
+        if (resp.status === 404) missing = e; else failed = e;
         continue;
       }
       if (resp.headers && typeof resp.headers.get === 'function') {
         const ct = (resp.headers.get('content-type') || '').toLowerCase();
         if (ct && (ct.includes('text/html') || ct.includes('application/xhtml'))) {
-          lastErr = new Error('Unexpected HTML content-type from JSON endpoint');
+          failed = new Error('Unexpected HTML content-type from JSON endpoint');
           continue;
         }
       }
-      const parsed = await resp.json();
+      const parsed = await parse(resp);
       if (parsed === null || typeof parsed !== 'object') {
-        lastErr = new Error('Invalid JSON payload from endpoint');
+        failed = new Error('Invalid JSON payload from endpoint');
         continue;
       }
       return parsed;
     } catch (e) {
-      lastErr = e instanceof Error ? e : new Error(String(e));
+      failed = e instanceof Error ? e : new Error(String(e));
     }
   }
-  throw lastErr || new Error('All configured endpoints failed');
+  throw failed || missing || invalid || new Error('All configured endpoints failed');
 }
