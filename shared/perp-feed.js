@@ -11,8 +11,8 @@
 //   GET /seqob/v1/perp/market/<id>/candles?interval=<s>&limit=<n>   { candles: [{ t, o, h, l, c, v }] }
 //   GET /seqob/v1/perp/market/<id>/trades?limit=<n>  { trades: [{ price, size, side, ts }] }
 import { relayGetJSON } from './book.js';
-import { marketById } from './perp-catalog.js';
-import { MAX, BPS } from './perp-math.js';
+import { BTC_MARKET, marketById } from './perp-catalog.js';
+import { MAX, BPS, RATIO_DECIMALS, RATIO_ONE, btcRatio, btcRatioCandles } from './perp-math.js';
 import { whole, priceOf, sizeOf, readEach, fetchQuotes, bookOfQuotes, notServed } from './perp-relay.js';
 
 const sideOf = (v) => { if (v !== 'buy' && v !== 'sell') throw new Error('not a side'); return v; };
@@ -49,10 +49,35 @@ export const parseTrades = (j) => readEach(j && j.trades, (t) => ({
 })).sort((a, b) => b.ts - a.ts);
 
 const get = (path) => relayGetJSON('chain', '/v1/perp/' + path);
+// A USD-only relay may ignore the query. Only an explicit BTC answer has 12-decimal prices.
+async function getBtc(path) {
+  const j = await get(path + (path.includes('?') ? '&' : '?') + 'priced_in=BTC').catch(() => null);
+  return j?.priced_in === 'BTC' && j.price_decimals === RATIO_DECIMALS ? j : null;
+}
+async function getUsd(path) {
+  const j = await get(path);
+  if ((j.priced_in ?? 'USD') !== 'USD' || (j.price_decimals ?? 8) !== 8) throw new Error('expected USD prices');
+  return j;
+}
 export async function fetchFeeds() {
-  const feeds = parseFeeds(await get('markets'));
+  const feeds = parseFeeds(await getUsd('markets'));
   if (!Object.keys(feeds).length) throw new Error('no market has a price');
   return feeds;
+}
+export const fetchBtcFeeds = async () => parseFeeds(await getBtc('markets'));
+
+// The account and both legs of an order still use the USD feeds. Only the displayed pair
+// takes the relay's BTC figures, falling back per market when it serves just some of them.
+export function btcFeed(id, usd, btc) {
+  if (id === BTC_MARKET) return null;
+  if (btc[id]) return btc[id];
+  const f = usd?.[id], b = usd?.[BTC_MARKET];
+  if (!f || !b) return null;
+  return {
+    mark: btcRatio(f.mark, b.mark, RATIO_ONE),
+    open24h: f.open24h && b.open24h ? btcRatio(f.open24h, b.open24h, RATIO_ONE) : null,
+    volumeUsd: f.volumeUsd, sessionOpen: f.sessionOpen && b.sessionOpen, halted: f.halted || b.halted,
+  };
 }
 // The live quotes, or the order book of a relay that serves no quotes, such as a demo's. That one is
 // read only when every relay asked has none: an empty book is an answer, and so is a view a relay calls
@@ -65,8 +90,32 @@ export async function fetchBook(id) {
   }
   return bookOfQuotes(quotes);
 }
-export const fetchCandles = async (id, interval, limit) => parseCandles(await get(`market/${id}/candles?interval=${interval}&limit=${limit}`));
-export const fetchTrades = async (id, limit = 60) => parseTrades(await get(`market/${id}/trades?limit=${limit}`));
+// Candles and trades can be available independently. Only read the two USD series
+// when the corresponding BTC series is missing or has no usable rows.
+async function series(id, pricedIn, path, parse, combine, interval) {
+  const usd = async (market) => parse(await getUsd(path(market)));
+  if (pricedIn !== 'BTC' || id === BTC_MARKET) return usd(id);
+  const j = await getBtc(path(id));
+  if (j && j.market_id === id && (interval == null || j.interval === interval)) {
+    const rows = parse(j);
+    if (rows.length) return rows;
+  }
+  const [base, btc] = await Promise.all([usd(id), usd(BTC_MARKET)]);
+  return combine(base, btc);
+}
+export const fetchCandles = (id, interval, limit, pricedIn = 'USD') => series(id, pricedIn,
+  (m) => `market/${m}/candles?interval=${interval}&limit=${limit}`, parseCandles,
+  (base, btc) => btcRatioCandles(base, btc, { one: RATIO_ONE }), interval);
+
+export const fetchTrades = (id, limit = 60, pricedIn = 'USD') => series(id, pricedIn,
+  (m) => `market/${m}/trades?limit=${limit}`, parseTrades, (base, btc) => {
+    // Both lists are newest first. Never price a trade with a later BTC trade.
+    let i = 0;
+    return base.map((t) => {
+      while (i < btc.length && btc[i].ts > t.ts) i++;
+      return { ...t, price: btc[i] ? btcRatio(t.price, btc[i].price, RATIO_ONE) : null };
+    });
+  });
 
 // The wallet's answer to `getPerpAccount`, as shared/perp-math.js counts it, with its resting orders:
 //   { settle: { ticker, decimals, balance }, realized_pnl_usd,

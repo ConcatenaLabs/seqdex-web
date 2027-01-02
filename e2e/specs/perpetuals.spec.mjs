@@ -565,3 +565,85 @@ test.describe('390 pixels wide', () => {
     });
   }
 });
+
+test.describe('BTC feed', () => {
+  test.use({ wallet: 'perps' });
+  test('the relay prices the header, chart and trades while margin keeps the USD marks', async ({ page, open }) => {
+    const unit = { priced_in: 'BTC', price_decimals: 12 };
+    await page.route('**/v1/perp/markets?priced_in=BTC', (route) => route.fulfill({ json: {
+      ...unit, markets: [{ market_id: 1, mark: '31000000000', open_24h: '25000000000', high_24h: '34000000000',
+        low_24h: '24000000000', volume_usd_24h: '300000000000', session_open: true, halted: true }],
+    } }));
+    await page.route('**/v1/perp/market/1/candles?*priced_in=BTC', (route) => route.fulfill({ json: {
+      ...unit, market_id: 1, interval: 3600,
+      candles: [{ t: 1800000000, o: '31000000000', h: '33000000000', l: '30000000000', c: '32000000000', v: '100000000' }],
+    } }));
+    await page.route('**/v1/perp/market/1/trades?*priced_in=BTC', (route) => route.fulfill({ json: {
+      ...unit, market_id: 1, trades: [{ ts: 1800000000, price: '33000000000', size: '100000000', side: 'sell' }],
+    } }));
+    await open(PAGE + '?market=ETH-USD');
+    await ready(page);
+    await pricedIn(page, 'BTC').click();
+    await expect(page.locator('.t-mbar #sessionBadge')).toHaveText('Market halted');
+    await expect(page.locator('#lastPrice')).toHaveText('0.0310000');
+    await expect(page.locator('#lastChange')).toHaveText('+24.00%');
+    await expect(page.locator('#statHigh')).toHaveText('0.0340000');
+    await expect(page.locator('#statLow')).toHaveText('0.0240000');
+    await expect(page.locator('#lastUsd')).toHaveText('≈ $3,000.00');
+    await expect(page.locator('#mEquity')).toHaveText('0.10200000 BTC');
+    await expect(page.locator('#legend .t-leg-ohlc')).toContainText('C 0.0320000');
+    await page.locator('#bookTabs button[data-b="trades"]').click();
+    await expect(page.locator('#trades .row')).toContainText('0.0330000');
+    await page.locator('#fSize').fill('1');
+    await expect(page.locator('#fEstimate')).toContainText('This market is halted.');
+    await expect(page.locator('#fGo')).toBeDisabled();
+    await pricedIn(page, 'USD').click();
+    await expect(page.locator('.t-mbar #sessionBadge')).toHaveText('Session open');
+    await expect(page.locator('#lastPrice')).toHaveText('3,000.00');
+  });
+});
+
+for (const options of [{ features: [] }, { without: ['pledgePerpBtc', 'exitPerpAccount'] }]) {
+  test.describe(options.features ? 'methods without the vault feature' : 'vault feature without the methods', () => {
+    test.use({ wallet: { mode: 'perps', ...options } });
+    test('neither pledge nor exit can request approval', async ({ page, open }) => {
+      await open(PAGE);
+      await expect(page.locator('#mEquity')).toBeVisible();
+      await expect(page.locator('#exitBtn')).toBeDisabled();
+      await page.locator('#pledgeBtn').click();
+      await page.locator('#pledgeAmount').fill('0.0005');
+      await expect(page.locator('#pledgeGo')).toBeDisabled();
+      expect(await requests(page)).toEqual([]);
+    });
+  });
+}
+
+test.describe('wallet approval', () => {
+  test.use({ wallet: { mode: 'perps', answers: { pledgePerpBtc: {} }, refusals: { exitPerpAccount: 'the user rejected the request' } } });
+  test('an unconfirmed pledge and a declined exit never show success', async ({ page, open }) => {
+    await open(PAGE);
+    await expect(page.locator('#mEquity')).toBeVisible();
+    await page.locator('#pledgeBtn').click();
+    await page.locator('#pledgeAmount').fill('0.0005');
+    await page.locator('#pledgeGo').click();
+    await expect(page.locator('#fStatus')).toContainText('Check your wallet before trying again.');
+    await page.evaluate(() => {
+      const request = window.sequentia.request;
+      window.sequentia.request = async (args) => {
+        if (args.method === 'exitPerpAccount') await new Promise((resolve) => { window.answerExit = resolve; });
+        return request(args);
+      };
+    });
+    await page.locator('#exitBtn').click();
+    await expect(page.locator('#exitModal')).toContainText('120 Sequentia blocks');
+    await expect(page.locator('#exitBtn')).toBeDisabled();
+    expect(await railWords(page)).toEqual([]);
+    await page.evaluate(() => window.answerExit());
+    await expect(page.locator('#exitModal')).toHaveCount(0);
+    await expect(page.locator('#fStatus')).toHaveText('You declined in the wallet. Nothing was changed.');
+    expect(await requests(page)).toEqual([
+      { method: 'pledgePerpBtc', params: { sats: '50000' } },
+      { method: 'exitPerpAccount', params: {} },
+    ]);
+  });
+});

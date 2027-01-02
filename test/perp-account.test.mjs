@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRegistry, setRegistryForTest, settlementAssets } from '../shared/meta.js';
 import { parseAccount } from '../shared/perp-feed.js';
-import { MAX_MARGIN_ATOMS, isEmptyAccount, marginAction, marginAssets, walletAtoms, planMargin } from '../shared/perp-account.js';
+import { MAX_MARGIN_ATOMS, isEmptyAccount, marginAction, marginAssets, walletAtoms, planMargin, vaultActions, planPledge } from '../shared/perp-account.js';
 import { parseFeeCredit } from '../js/portfolio-page.js';
 
 const id = (byte) => byte.repeat(32);
@@ -131,4 +131,26 @@ test('a new account is offered the assets of live makers first, and every other 
   }
   // An account that is open keeps to what it settles in.
   assert.deepEqual(ids(marginAssets(assets, active, [{ settleAsset: id('02') }])), ['01', '03']);
+});
+
+test('pledge and exit require an active account, the vault feature and the respective method', () => {
+  const ready = { kind: 'ready', data: parseAccount(answer(settle('1'))) };
+  const features = new Set(['perp-vault']), methods = { canPledge: true, canExit: true };
+  for (const other of [{ kind: 'unread' }, { kind: 'unopened' }, { kind: 'ready', data: parseAccount(answer()) }]) {
+    assert.deepEqual(vaultActions(other, features, methods), {});
+  }
+  assert.deepEqual(vaultActions(ready, new Set(['perp-btc-pairs']), methods), {});
+  assert.equal(vaultActions(ready, features, { canPledge: true }).exit, null);
+  assert.deepEqual(vaultActions(ready, features, methods), { canPledge: true, exit: { method: 'exitPerpAccount' } });
+});
+
+test('pledge sends only whole satoshis and refuses a second pledge, even after credit expires', () => {
+  const data = parseAccount(answer(settle('1')));
+  const plan = (text, more) => planPledge({ text, data, canPledge: true, ...more });
+  assert.deepEqual(plan('000.00050000'), { sats: 50000n, why: null, method: 'pledgePerpBtc', params: { sats: '50000' } });
+  assert.deepEqual(plan('0.12345678').params, { sats: '12345678' });
+  for (const text of ['', '0', '-1', '1e-3', '0.00049999', '0.000500001', '21000000.00000001']) assert.equal(plan(text).method, undefined);
+  for (const more of [{ have: 49999n }, { data: null }, { canPledge: false }, { data: { ...data, btcPledge: { sats: 50000n, creditActive: false } } }]) {
+    assert.equal(plan('0.0005', more).method, undefined);
+  }
 });

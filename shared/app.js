@@ -26,6 +26,41 @@ export const el = (t, c, txt) => {
   return e;
 };
 
+// Puts `content` in a dialog on the page and returns what closes it, by which the focus goes
+// back to where it was.
+export function openDialog(id, title, content, focus, onclose = () => {}) {
+  const back = document.activeElement;
+  const modal = el('div', 'cm-backdrop'), dialog = el('div', 'cm-dialog');
+  modal.id = id;
+  modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true'); modal.setAttribute('aria-label', title);
+  const head = el('div', 'cm-head'), body = el('div', 'cm-body');
+  const shutBtn = el('button', 'cm-close', '✕');
+  shutBtn.type = 'button'; shutBtn.setAttribute('aria-label', 'Close'); shutBtn.onclick = close;
+  head.append(el('h2', null, title), shutBtn);
+  body.append(...content);
+  dialog.append(head, body);
+  modal.appendChild(dialog);
+  const onKey = (e) => {
+    if (e.key === 'Escape') { close(); return; }
+    if (e.key !== 'Tab') return;
+    // The keyboard stays in the dialog while it is open.
+    const stops = [...dialog.querySelectorAll('button, input, select')].filter((x) => !x.disabled), i = stops.indexOf(document.activeElement);
+    if (e.shiftKey ? i <= 0 : i === stops.length - 1) { e.preventDefault(); stops[e.shiftKey ? stops.length - 1 : 0].focus(); }
+  };
+  function close() {
+    if (!modal.isConnected) return;
+    document.removeEventListener('keydown', onKey);
+    modal.remove();
+    onclose();
+    if (back && back.isConnected) back.focus();
+  }
+  modal.onclick = (e) => { if (e.target === modal) close(); };
+  document.addEventListener('keydown', onKey);
+  document.body.appendChild(modal);
+  focus.focus();
+  return close;
+}
+
 // Pure smart connector ranking: leads with detected extension or Web Wallet + Ambra Mobile,
 // folds desktop-only / secondary connectors under "More", and hides desktop-only options on mobile.
 export function rankConnectors({ connectors, isMobile = false, extensionPresent = false, webwalletOpen = false, phonePaired = false }) {

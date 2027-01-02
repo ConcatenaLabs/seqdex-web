@@ -25,8 +25,8 @@ const PERPS = {
   splicePerpAccount: { txid: 'd2'.repeat(32) },
   placePerpOrder: { filled: '100000000' },
   cancelPerpOrder: {},
-  pledgePerpBtc: {},
-  exitPerpAccount: {},
+  pledgePerpBtc: { txid: 'd3'.repeat(32) },
+  exitPerpAccount: { txid: 'd4'.repeat(32) },
 };
 
 function install({ answers, refusals, then }) {
@@ -56,13 +56,13 @@ function install({ answers, refusals, then }) {
 // the methods named, one that fails the methods of `refusals` with the words given, and one that
 // answers as `then[method]` says once that method was approved.
 export function connectedWallet(page, wallet) {
-  const { mode, answers: own = {}, without = [], refusals = {}, then = {} } = typeof wallet === 'string' ? { mode: wallet } : wallet;
+  const { mode, features = mode === 'perps' ? ['perp-vault'] : [], answers: own = {}, without = [], refusals = {}, then = {} } = typeof wallet === 'string' ? { mode: wallet } : wallet;
   const answers = { ...USER, ...(mode === 'developer' ? DEVELOPER : {}), ...(mode === 'perps' ? PERPS : {}), getWalletMode: { mode: mode === 'perps' ? 'user' : mode }, ...own };
   for (const method of without) delete answers[method];
   answers.getCapabilities = {
     provider: 'sequentia-wallet-extension', version: 'e2e', network: 'sequentia-testnet',
     methods: [...Object.keys(answers), 'connect', 'placeOrder', 'cancelOrder'],
-    features: ['balances-total', 'order-no-rest', 'order-post-only'],
+    features: ['balances-total', 'order-no-rest', 'order-post-only', ...features],
     events: ['accountsChanged', 'disconnect', 'modeChanged'],
   };
   return page.addInitScript(install, { answers, refusals, then });

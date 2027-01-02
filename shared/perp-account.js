@@ -1,11 +1,13 @@
 // Opening a perpetuals account and moving its margin: when each is offered, and what is asked of
 // the wallet. The requests are those of sequentia-extension/doc/PROVIDER.md, no field more:
+//   pledgePerpBtc      { sats }
+//   exitPerpAccount    no parameters
 //   openPerpAccount    { asset, amount }
 //   splicePerpAccount  { direction: 'deposit' | 'withdraw', asset, amount }
 // `asset` is a 64-hex id out of the registry's verified entries (shared/meta.js,
 // settlementAssets), `amount` a decimal string of whole atoms.
 import { amountAtoms } from './market-book.js';
-import { portfolioHealth, formatFixed } from './perp-math.js';
+import { E8, MIN_PLEDGE_SATS, portfolioHealth, formatFixed } from './perp-math.js';
 
 // The most one deposit or withdrawal may name, as the wallet's contract has it.
 export const MAX_MARGIN_ATOMS = 400_000_000n * 100_000_000n;
@@ -19,6 +21,30 @@ export const isEmptyAccount = (a) => a.settleBalance === 0n && a.realizedPnl ===
 export function marginAction({ kind, data }, { canOpen = false, canSplice = false } = {}) {
   if (kind === 'unopened' || (kind === 'ready' && isEmptyAccount(data))) return canOpen ? 'open' : null;
   return kind === 'ready' && canSplice ? 'adjust' : null;
+}
+
+// A pledge and an exit both need an existing account and an explicit wallet capability.
+export function vaultActions({ kind, data }, features, { canPledge, canExit }) {
+  if (!features.has('perp-vault') || kind !== 'ready' || isEmptyAccount(data)) return {};
+  return {
+    canPledge,
+    exit: canExit ? { method: 'exitPerpAccount' } : null,
+  };
+}
+
+// A disconnected visitor can still preview the amount. Only a wallet offering the action
+// gets a request, and only the decimal integer number of satoshis goes to it.
+export function planPledge({ text, have = null, data = null, canPledge = false }) {
+  const locked = data?.btcPledge;
+  if (locked) return { why: `${formatFixed(locked.sats, 8)} BTC is pledged already. You can pledge more once it is released.` };
+  if (!String(text || '').trim()) return { why: '' };
+  let sats;
+  try { sats = amountAtoms(text, 8); } catch (e) { return { why: e.message[0].toUpperCase() + e.message.slice(1) + '.' }; }
+  if (sats < MIN_PLEDGE_SATS) return { sats, why: `The smallest amount is ${formatFixed(MIN_PLEDGE_SATS, 8)} BTC.` };
+  if (sats > 21_000_000n * E8) return { why: 'This amount is too large.' };
+  if (have != null && sats > have) return { sats, why: 'This is more BTC than your wallet has.' };
+  if (!data || !canPledge) return { sats, why: null };
+  return { sats, why: null, method: 'pledgePerpBtc', params: { sats: sats.toString() } };
 }
 
 // The assets an account's margin can move in. Bridged USDC settles an account in USDC, and a
